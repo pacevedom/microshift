@@ -29,7 +29,6 @@ import (
 	"github.com/openshift/microshift/pkg/util"
 	"github.com/openshift/microshift/pkg/util/cryptomaterial"
 
-	klog "k8s.io/klog/v2"
 	kubescheduler "k8s.io/kubernetes/cmd/kube-scheduler/app"
 	schedulerOptions "k8s.io/kubernetes/cmd/kube-scheduler/app/options"
 )
@@ -82,40 +81,16 @@ func (s *KubeScheduler) Run(ctx context.Context, ready chan<- struct{}, stopped 
 		return fmt.Errorf("failed to write kube-scheduler config: %w", err)
 	}
 
-	errorChannel := make(chan error, 1)
-
-	// run readiness check
-	go func() {
-		// This endpoint uses a self-signed certificate on purpose, we need to skip verification.
-		healthcheckStatus := util.RetryGet(ctx, "https://localhost:10259/healthz", cryptomaterial.CACertPath(cryptomaterial.KubeAPIServerLocalhostSigner(cryptomaterial.CertsDirectory(config.DataDir))))
-		if healthcheckStatus != 200 {
-			klog.Errorf("%s healthcheck failed due to kube-scheduler failure to start", s.Name())
-			errorChannel <- errors.New("kube-scheduler healthcheck failed")
+	return util.RunWithReadiness(ctx, s.Name(), ready, func(ctx context.Context) error {
+		cc, sched, err := kubescheduler.Setup(ctx, s.options)
+		if err != nil {
+			return err
 		}
-
-		klog.Infof("%s is ready", s.Name())
-		close(ready)
-	}()
-
-	cc, sched, err := kubescheduler.Setup(ctx, s.options)
-	if err != nil {
-		return err
-	}
-
-	panicChannel := make(chan any, 1)
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				panicChannel <- r
-			}
-		}()
-		errorChannel <- kubescheduler.Run(ctx, cc, sched)
-	}()
-
-	select {
-	case err := <-errorChannel:
-		return err
-	case perr := <-panicChannel:
-		panic(perr)
-	}
+		return kubescheduler.Run(ctx, cc, sched)
+	}, func(ctx context.Context) error {
+		if util.RetryGet(ctx, "https://localhost:10259/healthz", cryptomaterial.CACertPath(cryptomaterial.KubeAPIServerLocalhostSigner(cryptomaterial.CertsDirectory(config.DataDir)))) != 200 {
+			return errors.New("kube-scheduler healthcheck failed")
+		}
+		return nil
+	})
 }

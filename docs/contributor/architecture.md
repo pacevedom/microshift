@@ -136,6 +136,8 @@ Every service run has its own child context and readiness and completion channel
 
 `ServiceManager.StartService(ctx, name, cfg)` starts a single stopped service after boot. It prepares a new runner from the supplied validated configuration and waits for that run to signal readiness. Direct prerequisites must be ready or have completed successfully after signaling readiness; a stopped or failed prerequisite does not qualify. The call does not start prerequisites or dependents. Canceling the request before startup succeeds requests teardown of the new run, while a successful run remains tied to the manager's lifetime. A runtime start failure before readiness is returned to the caller, without triggering process-wide shutdown.
 
+In single-node mode, the embedded scheduler treats service-context cancellation as a normal stop. It shuts down its HTTPS endpoint and removes its `/configz` registration before returning, so the next run can bind the same address and register its new configuration. Existing pods keep running; new placements wait for the scheduler to resume. This does not change multinode leader-election behavior.
+
 ## Certificate Renewal Transactions
 
 The renewal CLI stages new certificates without replacing active files.

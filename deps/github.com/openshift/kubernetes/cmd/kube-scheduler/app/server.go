@@ -205,9 +205,13 @@ func Run(ctx context.Context, cc *schedulerserverconfig.CompletedConfig, sched *
 	externalConfig.SetGroupVersionKind(configv1.SchemeGroupVersion.WithKind("KubeSchedulerConfiguration"))
 
 	// Configz registration.
-	if cz, err := configz.New("componentconfig"); err != nil {
+	const configzName = "componentconfig"
+	cz, err := configz.New(configzName)
+	if err != nil {
 		return fmt.Errorf("unable to register configz: %w", err)
-	} else if err := cz.Set(externalConfig); err != nil {
+	}
+	defer configz.Delete(configzName)
+	if err := cz.Set(externalConfig); err != nil {
 		return fmt.Errorf("unable to set configz: %w", err)
 	}
 
@@ -363,7 +367,7 @@ func Run(ctx context.Context, cc *schedulerserverconfig.CompletedConfig, sched *
 	close(waitingForLeader)
 	sched.Run(ctx)
 	gracefulShutdownSecureServer()
-	return fmt.Errorf("finished without leader elect")
+	return ctx.Err()
 }
 
 // buildHandlerChain wraps the given handler with the standard filters.
