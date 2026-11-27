@@ -44,10 +44,11 @@ type ServiceManager struct {
 
 	errChan chan error
 
-	stopMu sync.Mutex   // Serializes stops.
-	runsMu sync.RWMutex // Protects run publication; held for reading during a stop.
-	runCtx context.Context
-	runs   map[string]*serviceRun
+	lifecycleMu sync.Mutex   // Serializes runtime starts, stops, and restarts.
+	restartErr  error        // Set if the previous config could not be restored.
+	runsMu      sync.RWMutex // Protects run publication; held for reading during a stop.
+	runCtx      context.Context
+	runs        map[string]*serviceRun
 }
 
 func NewServiceManager(startRec *startuprecorder.StartupRecorder) *ServiceManager {
@@ -97,6 +98,11 @@ func (m *ServiceManager) StartService(ctx context.Context, name string, cfg *con
 	if cfg == nil {
 		return fmt.Errorf("starting service %q requires a configuration", name)
 	}
+	if !m.lifecycleMu.TryLock() {
+		return fmt.Errorf("a service lifecycle operation is already in progress")
+	}
+	defer m.lifecycleMu.Unlock()
+
 	m.runsMu.RLock()
 	service, err := m.startableService(ctx, name)
 	m.runsMu.RUnlock()
@@ -104,12 +110,16 @@ func (m *ServiceManager) StartService(ctx context.Context, name string, cfg *con
 		return err
 	}
 
-	// Preparation does not affect live runs. Do it outside the lock so a stop
-	// is not delayed by configuration I/O, then recheck before publishing.
+	// Prepare without holding the run-state lock; check state again at launch.
 	runner, err := service.PrepareRun(ctx, cfg)
 	if err != nil {
 		return fmt.Errorf("prepare service %q: %w", name, err)
 	}
+	return m.startPreparedService(ctx, service, runner)
+}
+
+func (m *ServiceManager) startPreparedService(ctx context.Context, service Service, runner Runner) error {
+	name := service.Name()
 	run, err := m.launchStoppedService(ctx, service, runner)
 	if err != nil {
 		return err
@@ -165,9 +175,7 @@ func (m *ServiceManager) startableService(ctx context.Context, name string) (Ser
 }
 
 func (m *ServiceManager) launchStoppedService(ctx context.Context, service Service, runner Runner) (*serviceRun, error) {
-	if !m.runsMu.TryLock() {
-		return nil, fmt.Errorf("a service lifecycle operation is already in progress")
-	}
+	m.runsMu.Lock()
 	defer m.runsMu.Unlock()
 	name := service.Name()
 	if _, err := m.startableService(ctx, name); err != nil {
@@ -181,7 +189,7 @@ func (m *ServiceManager) launchStoppedService(ctx context.Context, service Servi
 // StopAll stops all registered services in reverse dependency order after
 // startup is ready. It uses the same cancellation semantics as StopServices.
 func (m *ServiceManager) StopAll(ctx context.Context) error {
-	return m.stopServices(ctx, nil)
+	return m.requestStop(ctx, nil)
 }
 
 // StopServices stops the named services in reverse dependency order, stopping
@@ -193,15 +201,19 @@ func (m *ServiceManager) StopServices(ctx context.Context, names ...string) erro
 	if len(names) == 0 {
 		return nil
 	}
+	return m.requestStop(ctx, names)
+}
+
+func (m *ServiceManager) requestStop(ctx context.Context, names []string) error {
+	if !m.lifecycleMu.TryLock() {
+		return fmt.Errorf("a service lifecycle operation is already in progress")
+	}
+	defer m.lifecycleMu.Unlock()
 	return m.stopServices(ctx, names)
 }
 
-// A nil names slice selects all services.
+// A nil names slice selects all services. The caller holds lifecycleMu.
 func (m *ServiceManager) stopServices(ctx context.Context, names []string) error {
-	if !m.stopMu.TryLock() {
-		return fmt.Errorf("a service stop is already in progress")
-	}
-	defer m.stopMu.Unlock()
 	m.runsMu.RLock()
 	defer m.runsMu.RUnlock()
 	if m.runs == nil {

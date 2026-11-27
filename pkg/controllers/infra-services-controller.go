@@ -41,7 +41,6 @@ func (s *InfrastructureServicesManager) Dependencies() []string {
 
 func (s *InfrastructureServicesManager) Run(ctx context.Context, ready chan<- struct{}, stopped chan<- struct{}) error {
 	defer close(stopped)
-	defer close(ready)
 
 	priorityClasses := []string{"core/priority-class-openshift-user-critical.yaml"}
 	if err := assets.ApplyPriorityClasses(ctx, priorityClasses, s.cfg.KubeConfigPath(config.KubeAdmin)); err != nil {
@@ -53,5 +52,6 @@ func (s *InfrastructureServicesManager) Run(ctx context.Context, ready chan<- st
 		return err
 	}
 	klog.Infof("%s launched ocp componets", s.Name())
+	close(ready)
 	return ctx.Err()
 }

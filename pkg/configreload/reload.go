@@ -1,0 +1,105 @@
+// Package configreload watches the configuration files and requests targeted
+// service restarts when supported settings change.
+package configreload
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"slices"
+
+	"github.com/openshift/microshift/pkg/config"
+	"k8s.io/klog/v2"
+)
+
+// RestartFunc applies a restart plan to the named direct targets. It must
+// validate all names before stopping anything and return nil only once the
+// replacement services are ready. The callback owns lifecycle serialization,
+// timeouts, and recovery if it stops a service but cannot start its replacement.
+type RestartFunc func(ctx context.Context, previous, candidate *config.Config, names ...string) error
+
+// Run watches the MicroShift configuration files and processes one candidate
+// at a time until ctx is canceled or the watcher fails. The first candidate
+// is compared with the validated config used at startup. The supplied config
+// and subsequent candidates must be treated as immutable.
+func Run(ctx context.Context, applied *config.Config, restart RestartFunc) error {
+	if applied == nil || restart == nil {
+		return errors.New("config reload requires the applied configuration and a restart function")
+	}
+	r := reloader{
+		mainFile:  config.ConfigFile,
+		dropInDir: config.ConfigDropInDir,
+		applied:   applied,
+		restart:   restart,
+	}
+	return r.run(ctx)
+}
+
+type reloader struct {
+	mainFile  string
+	dropInDir string
+	applied   *config.Config
+	restart   RestartFunc
+
+	observed config.ConfigFileContents
+	checked  bool
+}
+
+func (r *reloader) run(ctx context.Context) error {
+	changes := make(chan struct{}, 1)
+	done := make(chan error, 1)
+	go func() { done <- r.watchChanges(ctx, changes) }()
+
+	for {
+		select {
+		case <-changes:
+			r.reload(ctx)
+		case <-ctx.Done():
+			<-done
+			return nil
+		case err := <-done:
+			return err
+		}
+	}
+}
+
+func (r *reloader) reload(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	files, err := config.ReadConfigFiles(r.mainFile, r.dropInDir)
+	if err != nil {
+		klog.ErrorS(err, "Could not read MicroShift config files for reload")
+		return
+	}
+	if r.checked && slices.EqualFunc(files, r.observed, bytes.Equal) {
+		return
+	}
+	r.observed, r.checked = files, true
+	candidate, err := files.Load()
+	if err != nil {
+		// Boot errors can include the original YAML or configuration values.
+		klog.ErrorS(nil, "MicroShift config reload rejected: candidate failed loading or validation; run microshift show-config for details")
+		return
+	}
+	// Preserve runtime inputs populated at startup, not read from YAML.
+	candidate.MultiNode = r.applied.MultiNode
+	candidate.Ingress.ServingCertificate = r.applied.Ingress.ServingCertificate
+	candidate.Ingress.ServingKey = r.applied.Ingress.ServingKey
+
+	plan, err := planRestart(r.applied, candidate)
+	if err != nil {
+		klog.ErrorS(err, "MicroShift config reload rejected")
+		return
+	}
+	if len(plan.services) == 0 || ctx.Err() != nil {
+		return
+	}
+	klog.InfoS("MicroShift config reload starting", "fields", plan.fields, "services", plan.services)
+	if err := r.restart(ctx, r.applied, candidate, plan.services...); err != nil {
+		klog.ErrorS(err, "MicroShift config reload failed", "fields", plan.fields, "services", plan.services)
+		return
+	}
+	r.applied = candidate
+	klog.InfoS("MicroShift config reload applied", "fields", plan.fields, "services", plan.services)
+}

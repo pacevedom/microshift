@@ -17,6 +17,7 @@ import (
 	"github.com/openshift/microshift/pkg/admin/prerun"
 	"github.com/openshift/microshift/pkg/components"
 	"github.com/openshift/microshift/pkg/config"
+	"github.com/openshift/microshift/pkg/configreload"
 	"github.com/openshift/microshift/pkg/controllers"
 	"github.com/openshift/microshift/pkg/controllers/c2cc"
 	"github.com/openshift/microshift/pkg/gdp"
@@ -325,6 +326,8 @@ func RunMicroshift(cfg *config.Config) error {
 
 	var serviceErr error
 	var orderedStop bool
+	var stopReload context.CancelFunc
+	var reloadStopped <-chan struct{}
 
 	select {
 	case <-ready:
@@ -357,6 +360,17 @@ func RunMicroshift(cfg *config.Config) error {
 			}
 		}()
 
+		reloadCtx, cancel := context.WithCancel(runCtx)
+		stopReload = cancel
+		done := make(chan struct{})
+		reloadStopped = done
+		go func() {
+			defer close(done)
+			if err := configreload.Run(reloadCtx, cfg, m.RestartServices); err != nil && reloadCtx.Err() == nil {
+				klog.ErrorS(err, "MicroShift configuration watch stopped")
+			}
+		}()
+
 		// Watch for SIGTERM or service error to exit, now that we are ready.
 		select {
 		case <-sigTerm:
@@ -365,6 +379,7 @@ func RunMicroshift(cfg *config.Config) error {
 		case err := <-m.ErrChan():
 			serviceErr = err
 			klog.Infof("Service error: %v", err)
+		case <-runCtx.Done():
 		}
 	case err := <-managerResult:
 		if runCtx.Err() == nil {
@@ -385,6 +400,15 @@ func RunMicroshift(cfg *config.Config) error {
 	microshiftStop := time.Now()
 	shutdownCtx, cancelShutdown := context.WithDeadline(context.Background(), microshiftStop.Add(gracefulShutdownTimeout*time.Second))
 	defer cancelShutdown()
+
+	// Release any in-progress reload before asking the manager to stop in order.
+	if stopReload != nil {
+		stopReload()
+		select {
+		case <-reloadStopped:
+		case <-shutdownCtx.Done():
+		}
+	}
 
 	if orderedStop {
 		if err := m.StopAll(shutdownCtx); err != nil {

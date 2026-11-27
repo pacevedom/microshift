@@ -298,6 +298,32 @@ The config file maps to Go structs in `pkg/config/`:
 
 The default configuration is maintained in `packaging/microshift/config.yaml`. Changes to config structs must be reflected in the default config file, and vice versa.
 
+### Runtime Reload Planning
+
+`pkg/configreload` uses `fsnotify` to watch the main config's parent directory and
+the recursive drop-in tree. It checks once after installing the watches, then only
+after filesystem events. Directory watches catch atomic file replacement and are
+rebuilt when the drop-in tree changes. Events within 200 ms of each other are
+coalesced into one check. There is no polling fallback: changes to symlink targets
+outside the watched directories do not trigger a reload.
+
+Each check reads all config files, then compares the validated candidate with
+the last applied configuration. A `restart` struct tag names the direct service
+targets for a field. An untagged effective change rejects the entire live
+reload; unchanged effective settings do not cause a restart.
+
+`microshift run` starts the watcher once the service manager is ready and cancels
+it before ordered shutdown. The coordinator passes the previous and candidate
+configurations and the direct targets to `ServiceManager.RestartServices`.
+The manager prepares every replacement before stopping anything, then stops the
+selected services in reverse dependency order and starts them in forward order.
+Independent start branches run concurrently. Untargeted services are not
+restarted, even if they depend on a target.
+
+The coordinator advances its baseline only after the replacements signal
+readiness. A failed restart attempts to restore the previous configuration;
+failure to restore requires a MicroShift process restart before more reloads.
+
 ## Build System
 
 MicroShift uses Makefile-based builds with OpenShift build machinery (`openshift/build-machinery-go`).
