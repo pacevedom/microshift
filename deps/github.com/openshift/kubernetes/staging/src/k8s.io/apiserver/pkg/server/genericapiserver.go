@@ -538,6 +538,7 @@ func (s preparedGenericAPIServer) Run(stopCh <-chan struct{}) error {
 // |                               |
 // |      HTTPServerStoppedListening (httpServerStoppedListeningCh)
 func (s preparedGenericAPIServer) RunWithContext(ctx context.Context) error {
+	defer s.lifecycleSignals.RunFinished.Signal()
 	stopCh := ctx.Done()
 	delayedStopCh := s.lifecycleSignals.AfterShutdownDelayDuration
 	shutdownInitiatedCh := s.lifecycleSignals.ShutdownInitiated
@@ -780,6 +781,11 @@ func (s preparedGenericAPIServer) RunWithContext(ctx context.Context) error {
 	unexpectedRequestsEventf.Store(eventfFunc(nil))
 
 	return nil
+}
+
+// RunFinished is closed when the serving run returns, including on startup failure.
+func (s *GenericAPIServer) RunFinished() <-chan struct{} {
+	return s.lifecycleSignals.RunFinished.Signaled()
 }
 
 // NonBlockingRun spawns the secure http server. An error is

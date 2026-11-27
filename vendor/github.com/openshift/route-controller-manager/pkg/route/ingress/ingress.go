@@ -76,7 +76,9 @@ import (
 // * paths with empty backends
 // * creating a dynamic route spec.host
 type Controller struct {
-	eventRecorder record.EventRecorder
+	eventRecorder  record.EventRecorder
+	broadcaster    record.EventBroadcaster
+	releaseMetrics func()
 
 	routeClient   routeclient.RoutesGetter
 	ingressClient kv1networking.IngressesGetter
@@ -185,7 +187,7 @@ type queueKey struct {
 }
 
 // NewController instantiates a Controller
-func NewController(eventsClient kv1core.EventsGetter, routeClient routeclient.RoutesGetter, ingressClient kv1networking.IngressesGetter, ingresses networkingv1informers.IngressInformer, ingressclasses networkingv1informers.IngressClassInformer, secrets coreinformers.SecretInformer, services coreinformers.ServiceInformer, routes routeinformers.RouteInformer) *Controller {
+func NewController(eventsClient kv1core.EventsGetter, routeClient routeclient.RoutesGetter, ingressClient kv1networking.IngressesGetter, ingresses networkingv1informers.IngressInformer, ingressclasses networkingv1informers.IngressClassInformer, secrets coreinformers.SecretInformer, services coreinformers.ServiceInformer, routes routeinformers.RouteInformer) (*Controller, error) {
 	broadcaster := record.NewBroadcaster()
 	broadcaster.StartLogging(klog.Infof)
 	// TODO: remove the wrapper when every clients have moved to use the clientset.
@@ -194,6 +196,7 @@ func NewController(eventsClient kv1core.EventsGetter, routeClient routeclient.Ro
 
 	c := &Controller{
 		eventRecorder: recorder,
+		broadcaster:   broadcaster,
 		queue:         workqueue.NewNamedRateLimitingQueue(workqueue.DefaultControllerRateLimiter(), "ingress-to-route"),
 
 		expectations:     newExpectations(),
@@ -273,12 +276,14 @@ func NewController(eventsClient kv1core.EventsGetter, routeClient routeclient.Ro
 		},
 	})
 
-	if !c.MetricsCreated() {
-		legacyregistry.MustRegister(c)
+	release, err := legacyregistry.RegisterForRun(c)
+	if err != nil {
+		c.queue.ShutDown()
+		broadcaster.Shutdown()
+		return nil, fmt.Errorf("register ingress-to-route metrics: %w", err)
 	}
-	klog.Info("ingress-to-route metrics registered with prometheus")
-
-	return c
+	c.releaseMetrics = release
+	return c, nil
 }
 
 func (c *Controller) processNamespace(obj interface{}) {
@@ -323,41 +328,58 @@ func (c *Controller) processIngress(obj interface{}) {
 }
 
 // Run begins watching and syncing.
-func (c *Controller) Run(workers int, stopCh <-chan struct{}) {
-	defer utilruntime.HandleCrash()
-	defer c.queue.ShutDown()
+func (c *Controller) Run(ctx context.Context, workers int) {
+	defer utilruntime.HandleCrashWithContext(ctx)
+	defer c.broadcaster.Shutdown()
+	defer func() {
+		if c.releaseMetrics != nil {
+			c.releaseMetrics()
+		}
+		unmanagedRoutes.Reset()
+		ingressesWithoutClassName.Reset()
+	}()
+	var wg sync.WaitGroup
+	defer func() {
+		c.queue.ShutDown()
+		wg.Wait()
+	}()
 
 	klog.Infof("Starting controller")
 
-	if !cache.WaitForCacheSync(stopCh, c.syncs...) {
+	if !cache.WaitForCacheSync(ctx.Done(), c.syncs...) {
 		utilruntime.HandleError(fmt.Errorf("timed out waiting for caches to sync"))
 		return
 	}
 
 	for i := 0; i < workers; i++ {
-		go wait.Until(c.worker, time.Second, stopCh)
+		wg.Go(func() { wait.UntilWithContext(ctx, c.worker, time.Second) })
 	}
 
-	<-stopCh
+	<-ctx.Done()
 	klog.Infof("Shutting down controller")
 }
 
-func (c *Controller) worker() {
-	for c.processNext() {
+func (c *Controller) worker(ctx context.Context) {
+	for ctx.Err() == nil && c.processNext(ctx) {
 	}
 	klog.V(4).Infof("Worker stopped")
 }
 
-func (c *Controller) processNext() bool {
+func (c *Controller) processNext(ctx context.Context) bool {
 	key, quit := c.queue.Get()
 	if quit {
 		return false
 	}
 	defer c.queue.Done(key)
+	if ctx.Err() != nil {
+		return false
+	}
 
 	klog.V(5).Infof("processing %v begin", key)
-	err := c.sync(key.(queueKey))
-	c.handleNamespaceErr(err, key)
+	err := c.sync(ctx, key.(queueKey))
+	if ctx.Err() == nil {
+		c.handleNamespaceErr(err, key)
+	}
 	klog.V(5).Infof("processing %v end", key)
 
 	return true
@@ -380,7 +402,7 @@ func (c *Controller) handleNamespaceErr(err error, key interface{}) {
 	}, corev1.EventTypeWarning, "FailedIngressToRouteConversion", "Error in converting Ingress to Route: %v", err)
 }
 
-func (c *Controller) sync(key queueKey) error {
+func (c *Controller) sync(ctx context.Context, key queueKey) error {
 	// sync all ingresses in the namespace
 	var incompleteIngressToRouteRules []string
 	if len(key.name) == 0 {
@@ -517,7 +539,7 @@ func (c *Controller) sync(key queueKey) error {
 	var errs []error
 	// add the new routes
 	for _, route := range creates {
-		if err := createRouteWithName(c.routeClient, ingress, route, c.expectations); err != nil {
+		if err := createRouteWithName(ctx, c.routeClient, ingress, route, c.expectations); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -554,14 +576,14 @@ func (c *Controller) sync(key queueKey) error {
 		if err != nil {
 			return err
 		}
-		_, err = c.routeClient.Routes(route.Namespace).Patch(context.TODO(), route.Name, types.JSONPatchType, data, metav1.PatchOptions{})
+		_, err = c.routeClient.Routes(route.Namespace).Patch(ctx, route.Name, types.JSONPatchType, data, metav1.PatchOptions{})
 		if err != nil {
 			errs = append(errs, err)
 		}
 	}
 	// purge any previously managed routes
 	for _, route := range old {
-		if err := c.routeClient.Routes(route.Namespace).Delete(context.TODO(), route.Name, metav1.DeleteOptions{}); err != nil && !kerrors.IsNotFound(err) {
+		if err := c.routeClient.Routes(route.Namespace).Delete(ctx, route.Name, metav1.DeleteOptions{}); err != nil && !kerrors.IsNotFound(err) {
 			errs = append(errs, err)
 		}
 	}
@@ -612,7 +634,7 @@ func (c *Controller) sync(key queueKey) error {
 			ingressIngresses = append(ingressIngresses, networkingv1.IngressLoadBalancerIngress{Hostname: canonicalHostname})
 		}
 		updatedIngress.Status.LoadBalancer.Ingress = ingressIngresses
-		if _, err := c.ingressClient.Ingresses(key.namespace).UpdateStatus(context.TODO(), updatedIngress, metav1.UpdateOptions{}); err != nil {
+		if _, err := c.ingressClient.Ingresses(key.namespace).UpdateStatus(ctx, updatedIngress, metav1.UpdateOptions{}); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -866,7 +888,7 @@ func referencesSecret(ingress *networkingv1.Ingress, host string) (string, bool)
 // createRouteWithName performs client side name generation so we can set a predictable expectation.
 // If we fail multiple times in a row we will return an error.
 // TODO: future optimization, check the local cache for the name first
-func createRouteWithName(client routeclient.RoutesGetter, ingress *networkingv1.Ingress, route *routev1.Route, expect *expectations) error {
+func createRouteWithName(ctx context.Context, client routeclient.RoutesGetter, ingress *networkingv1.Ingress, route *routev1.Route, expect *expectations) error {
 	base := route.GenerateName
 	var lastErr error
 	// only retry a limited number of times
@@ -880,7 +902,7 @@ func createRouteWithName(client routeclient.RoutesGetter, ingress *networkingv1.
 		// prevent racing with the route cache.
 		expect.Expect(ingress.Namespace, ingress.Name, route.Name)
 
-		_, err := client.Routes(route.Namespace).Create(context.TODO(), route, metav1.CreateOptions{})
+		_, err := client.Routes(route.Namespace).Create(ctx, route, metav1.CreateOptions{})
 		if err == nil {
 			return nil
 		}

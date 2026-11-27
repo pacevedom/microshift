@@ -23,7 +23,6 @@ import (
 	unstructuredv1 "k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
-	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
 
 	configv1 "github.com/openshift/api/config/v1"
@@ -40,7 +39,7 @@ import (
 )
 
 type OCPRouteControllerManager struct {
-	run           func(context.Context) error
+	run           func(context.Context, chan<- struct{}) error
 	kubeconfig    string
 	kubeadmconfig string
 }
@@ -102,21 +101,34 @@ func (s *OCPRouteControllerManager) configure(cfg *config.Config) error {
 		return err
 	}
 
-	const namespace = "openshift-route-controller-manager"
-	builder := controllercmd.NewController(s.Name(), route_controller_manager.RunRouteControllerManager, clock.RealClock{}).
-		WithKubeConfigFile(s.kubeconfig, nil).
-		WithComponentNamespace(namespace).
-		// Without an explicit owner reference, the builder will try using POD_NAME or the
-		// first pod in the target namespace (and fail because we have no pod).
-		WithComponentOwnerReference(&corev1.ObjectReference{
-			APIVersion: corev1.SchemeGroupVersion.String(),
-			Kind:       "Namespace",
-			Name:       namespace,
-			Namespace:  namespace,
-		}).
-		WithServer(*rcmConfig.ServingInfo, v1alpha1.DelegatedAuthentication{}, v1alpha1.DelegatedAuthorization{})
+	s.run = func(ctx context.Context, ready chan<- struct{}) error {
+		ctx, cancel := context.WithCancel(ctx)
+		var servingDone <-chan struct{}
+		defer func() {
+			cancel()
+			if servingDone != nil {
+				<-servingDone
+			}
+		}()
 
-	s.run = func(ctx context.Context) error {
+		start := func(ctx context.Context, controllerContext *controllercmd.ControllerContext) error {
+			servingDone = controllerContext.Server.RunFinished()
+			return route_controller_manager.RunRouteControllerManagerWithReady(ctx, controllerContext, ready)
+		}
+
+		const namespace = "openshift-route-controller-manager"
+		builder := controllercmd.NewController(s.Name(), start, clock.RealClock{}).
+			WithKubeConfigFile(s.kubeconfig, nil).
+			WithComponentNamespace(namespace).
+			// Without an explicit owner reference, the builder will try using POD_NAME or the
+			// first pod in the target namespace (and fail because we have no pod).
+			WithComponentOwnerReference(&corev1.ObjectReference{
+				APIVersion: corev1.SchemeGroupVersion.String(),
+				Kind:       "Namespace",
+				Name:       namespace,
+				Namespace:  namespace,
+			}).
+			WithServer(*rcmConfig.ServingInfo, v1alpha1.DelegatedAuthentication{}, v1alpha1.DelegatedAuthorization{})
 		return builder.Run(ctx, ctrlConfig)
 	}
 
@@ -170,38 +182,18 @@ func (s *OCPRouteControllerManager) Run(ctx context.Context, ready chan<- struct
 		return fmt.Errorf("failed to apply route controller manager service account: %w", err)
 	}
 
-	// Run healthcheck probe and controller in parallel.
-	// No matter which ends first - if it ends with an error,
-	// it'll cause ServiceManager to trigger graceful shutdown.
-
-	errc := make(chan error)
-
-	go func() {
-		healthcheckStatus := util.RetryTCPConnection(ctx, "localhost", "8445")
-		if !healthcheckStatus {
-			e := fmt.Errorf("initial healthcheck on %s failed", s.Name())
-			klog.Error(e)
-			errc <- e
-			return
+	controllersStarted := make(chan struct{})
+	return util.RunWithReadiness(ctx, s.Name(), ready, func(ctx context.Context) error {
+		return s.run(ctx, controllersStarted)
+	}, func(ctx context.Context) error {
+		select {
+		case <-controllersStarted:
+		case <-ctx.Done():
+			return ctx.Err()
 		}
-		klog.Infof("%s is ready", s.Name())
-		close(ready)
-	}()
-
-	panicChannel := make(chan any, 1)
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				panicChannel <- r
-			}
-		}()
-		errc <- s.run(ctx)
-	}()
-
-	select {
-	case err := <-errc:
-		return err
-	case perr := <-panicChannel:
-		panic(perr)
-	}
+		if !util.RetryTCPConnection(ctx, "localhost", "8445") {
+			return fmt.Errorf("initial healthcheck on %s failed", s.Name())
+		}
+		return nil
+	})
 }

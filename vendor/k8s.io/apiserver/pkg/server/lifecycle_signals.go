@@ -145,6 +145,9 @@ type lifecycleSignals struct {
 	// HTTP Server has stopped listening to the underlying socket.
 	HTTPServerStoppedListening lifecycleSignal
 
+	// RunFinished is signaled when the serving run returns.
+	RunFinished lifecycleSignal
+
 	// HasBeenReady is signaled when the readyz endpoint succeeds for the first time.
 	HasBeenReady lifecycleSignal
 
@@ -173,6 +176,7 @@ func newLifecycleSignals() lifecycleSignals {
 		NotAcceptingNewRequest:     newNamedChannelWrapper("NotAcceptingNewRequest", clock),
 		InFlightRequestsDrained:    newNamedChannelWrapper("InFlightRequestsDrained", clock),
 		HTTPServerStoppedListening: newNamedChannelWrapper("HTTPServerStoppedListening", clock),
+		RunFinished:                newNamedChannelWrapper("RunFinished", clock),
 		HasBeenReady:               newNamedChannelWrapper("HasBeenReady", clock),
 		MuxAndDiscoveryComplete:    newNamedChannelWrapper("MuxAndDiscoveryComplete", clock),
 	}

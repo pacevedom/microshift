@@ -31,6 +31,7 @@ type EnhancedControllerContext struct {
 
 	KubernetesInformers informers.SharedInformerFactory
 	RouteInformers      routeinformer.SharedInformerFactory
+	Workers             sync.WaitGroup
 
 	informersStartedLock   sync.Mutex
 	informersStartedClosed bool

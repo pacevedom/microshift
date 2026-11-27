@@ -167,8 +167,8 @@ Check TLS Endpoints
         VAR    ${TLS_AND_CIPHER_ARGS}=    -tls1_3 -ciphersuites ${cipher}    scope=TEST
     END
 
-    # api server, kubelet, kube controller manager and kube scheduler endpoint ports
-    FOR    ${port}    IN    6443    10250    10257    10259
+    # API server, route controller manager, kubelet, controller manager, and scheduler endpoint ports
+    FOR    ${port}    IN    6443    8445    10250    10257    10259
         ${stdout}=    Wait Until Keyword Succeeds    10x    10s
         ...    Openssl Connect Command    localhost:${port}
         ...    ${TLS_AND_CIPHER_ARGS}

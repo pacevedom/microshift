@@ -1,0 +1,408 @@
+diff --git a/deps/github.com/openshift/route-controller-manager/pkg/route/ingress/ingress.go b/deps/github.com/openshift/route-controller-manager/pkg/route/ingress/ingress.go
+--- a/deps/github.com/openshift/route-controller-manager/pkg/route/ingress/ingress.go
++++ b/deps/github.com/openshift/route-controller-manager/pkg/route/ingress/ingress.go
+@@ -76,7 +76,9 @@
+ // * paths with empty backends
+ // * creating a dynamic route spec.host
+ type Controller struct {
+-	eventRecorder record.EventRecorder
++	eventRecorder  record.EventRecorder
++	broadcaster    record.EventBroadcaster
++	releaseMetrics func()
+ 
+ 	routeClient   routeclient.RoutesGetter
+ 	ingressClient kv1networking.IngressesGetter
+@@ -185,7 +187,7 @@
+ }
+ 
+ // NewController instantiates a Controller
+-func NewController(eventsClient kv1core.EventsGetter, routeClient routeclient.RoutesGetter, ingressClient kv1networking.IngressesGetter, ingresses networkingv1informers.IngressInformer, ingressclasses networkingv1informers.IngressClassInformer, secrets coreinformers.SecretInformer, services coreinformers.ServiceInformer, routes routeinformers.RouteInformer) *Controller {
++func NewController(eventsClient kv1core.EventsGetter, routeClient routeclient.RoutesGetter, ingressClient kv1networking.IngressesGetter, ingresses networkingv1informers.IngressInformer, ingressclasses networkingv1informers.IngressClassInformer, secrets coreinformers.SecretInformer, services coreinformers.ServiceInformer, routes routeinformers.RouteInformer) (*Controller, error) {
+ 	broadcaster := record.NewBroadcaster()
+ 	broadcaster.StartLogging(klog.Infof)
+ 	// TODO: remove the wrapper when every clients have moved to use the clientset.
+@@ -194,6 +196,7 @@
+ 
+ 	c := &Controller{
+ 		eventRecorder: recorder,
++		broadcaster:   broadcaster,
+ 		queue:         workqueue.NewNamedRateLimitingQueue(workqueue.DefaultControllerRateLimiter(), "ingress-to-route"),
+ 
+ 		expectations:     newExpectations(),
+@@ -273,12 +276,14 @@
+ 		},
+ 	})
+ 
+-	if !c.MetricsCreated() {
+-		legacyregistry.MustRegister(c)
++	release, err := legacyregistry.RegisterForRun(c)
++	if err != nil {
++		c.queue.ShutDown()
++		broadcaster.Shutdown()
++		return nil, fmt.Errorf("register ingress-to-route metrics: %w", err)
+ 	}
+-	klog.Info("ingress-to-route metrics registered with prometheus")
+-
+-	return c
++	c.releaseMetrics = release
++	return c, nil
+ }
+ 
+ func (c *Controller) processNamespace(obj interface{}) {
+@@ -323,41 +328,58 @@
+ }
+ 
+ // Run begins watching and syncing.
+-func (c *Controller) Run(workers int, stopCh <-chan struct{}) {
+-	defer utilruntime.HandleCrash()
+-	defer c.queue.ShutDown()
++func (c *Controller) Run(ctx context.Context, workers int) {
++	defer utilruntime.HandleCrashWithContext(ctx)
++	defer c.broadcaster.Shutdown()
++	defer func() {
++		if c.releaseMetrics != nil {
++			c.releaseMetrics()
++		}
++		unmanagedRoutes.Reset()
++		ingressesWithoutClassName.Reset()
++	}()
++	var wg sync.WaitGroup
++	defer func() {
++		c.queue.ShutDown()
++		wg.Wait()
++	}()
+ 
+ 	klog.Infof("Starting controller")
+ 
+-	if !cache.WaitForCacheSync(stopCh, c.syncs...) {
++	if !cache.WaitForCacheSync(ctx.Done(), c.syncs...) {
+ 		utilruntime.HandleError(fmt.Errorf("timed out waiting for caches to sync"))
+ 		return
+ 	}
+ 
+ 	for i := 0; i < workers; i++ {
+-		go wait.Until(c.worker, time.Second, stopCh)
++		wg.Go(func() { wait.UntilWithContext(ctx, c.worker, time.Second) })
+ 	}
+ 
+-	<-stopCh
++	<-ctx.Done()
+ 	klog.Infof("Shutting down controller")
+ }
+ 
+-func (c *Controller) worker() {
+-	for c.processNext() {
++func (c *Controller) worker(ctx context.Context) {
++	for ctx.Err() == nil && c.processNext(ctx) {
+ 	}
+ 	klog.V(4).Infof("Worker stopped")
+ }
+ 
+-func (c *Controller) processNext() bool {
++func (c *Controller) processNext(ctx context.Context) bool {
+ 	key, quit := c.queue.Get()
+ 	if quit {
+ 		return false
+ 	}
+ 	defer c.queue.Done(key)
++	if ctx.Err() != nil {
++		return false
++	}
+ 
+ 	klog.V(5).Infof("processing %v begin", key)
+-	err := c.sync(key.(queueKey))
+-	c.handleNamespaceErr(err, key)
++	err := c.sync(ctx, key.(queueKey))
++	if ctx.Err() == nil {
++		c.handleNamespaceErr(err, key)
++	}
+ 	klog.V(5).Infof("processing %v end", key)
+ 
+ 	return true
+@@ -380,7 +402,7 @@
+ 	}, corev1.EventTypeWarning, "FailedIngressToRouteConversion", "Error in converting Ingress to Route: %v", err)
+ }
+ 
+-func (c *Controller) sync(key queueKey) error {
++func (c *Controller) sync(ctx context.Context, key queueKey) error {
+ 	// sync all ingresses in the namespace
+ 	var incompleteIngressToRouteRules []string
+ 	if len(key.name) == 0 {
+@@ -517,7 +539,7 @@
+ 	var errs []error
+ 	// add the new routes
+ 	for _, route := range creates {
+-		if err := createRouteWithName(c.routeClient, ingress, route, c.expectations); err != nil {
++		if err := createRouteWithName(ctx, c.routeClient, ingress, route, c.expectations); err != nil {
+ 			errs = append(errs, err)
+ 		}
+ 	}
+@@ -554,14 +576,14 @@
+ 		if err != nil {
+ 			return err
+ 		}
+-		_, err = c.routeClient.Routes(route.Namespace).Patch(context.TODO(), route.Name, types.JSONPatchType, data, metav1.PatchOptions{})
++		_, err = c.routeClient.Routes(route.Namespace).Patch(ctx, route.Name, types.JSONPatchType, data, metav1.PatchOptions{})
+ 		if err != nil {
+ 			errs = append(errs, err)
+ 		}
+ 	}
+ 	// purge any previously managed routes
+ 	for _, route := range old {
+-		if err := c.routeClient.Routes(route.Namespace).Delete(context.TODO(), route.Name, metav1.DeleteOptions{}); err != nil && !kerrors.IsNotFound(err) {
++		if err := c.routeClient.Routes(route.Namespace).Delete(ctx, route.Name, metav1.DeleteOptions{}); err != nil && !kerrors.IsNotFound(err) {
+ 			errs = append(errs, err)
+ 		}
+ 	}
+@@ -612,7 +634,7 @@
+ 			ingressIngresses = append(ingressIngresses, networkingv1.IngressLoadBalancerIngress{Hostname: canonicalHostname})
+ 		}
+ 		updatedIngress.Status.LoadBalancer.Ingress = ingressIngresses
+-		if _, err := c.ingressClient.Ingresses(key.namespace).UpdateStatus(context.TODO(), updatedIngress, metav1.UpdateOptions{}); err != nil {
++		if _, err := c.ingressClient.Ingresses(key.namespace).UpdateStatus(ctx, updatedIngress, metav1.UpdateOptions{}); err != nil {
+ 			errs = append(errs, err)
+ 		}
+ 	}
+@@ -866,7 +888,7 @@
+ // createRouteWithName performs client side name generation so we can set a predictable expectation.
+ // If we fail multiple times in a row we will return an error.
+ // TODO: future optimization, check the local cache for the name first
+-func createRouteWithName(client routeclient.RoutesGetter, ingress *networkingv1.Ingress, route *routev1.Route, expect *expectations) error {
++func createRouteWithName(ctx context.Context, client routeclient.RoutesGetter, ingress *networkingv1.Ingress, route *routev1.Route, expect *expectations) error {
+ 	base := route.GenerateName
+ 	var lastErr error
+ 	// only retry a limited number of times
+@@ -880,7 +902,7 @@
+ 		// prevent racing with the route cache.
+ 		expect.Expect(ingress.Namespace, ingress.Name, route.Name)
+ 
+-		_, err := client.Routes(route.Namespace).Create(context.TODO(), route, metav1.CreateOptions{})
++		_, err := client.Routes(route.Namespace).Create(ctx, route, metav1.CreateOptions{})
+ 		if err == nil {
+ 			return nil
+ 		}
+diff --git a/deps/github.com/openshift/route-controller-manager/pkg/route/ingress/ingress_test.go b/deps/github.com/openshift/route-controller-manager/pkg/route/ingress/ingress_test.go
+--- a/deps/github.com/openshift/route-controller-manager/pkg/route/ingress/ingress_test.go
++++ b/deps/github.com/openshift/route-controller-manager/pkg/route/ingress/ingress_test.go
+@@ -304,7 +304,7 @@
+ 	defer c.queue.ShutDown()
+ 
+ 	// load the ingresses for the namespace
+-	if err := c.sync(queueKey{namespace: "test"}); err != nil {
++	if err := c.sync(t.Context(), queueKey{namespace: "test"}); err != nil {
+ 		t.Errorf("Controller.sync() error = %v", err)
+ 	}
+ 	if c.queue.Len() != 1 {
+@@ -321,7 +321,7 @@
+ 	if key.(queueKey) != expectKey {
+ 		t.Fatalf("incorrect key: %v", key)
+ 	}
+-	if err := c.sync(key.(queueKey)); err != nil {
++	if err := c.sync(t.Context(), key.(queueKey)); err != nil {
+ 		t.Fatalf("Controller.sync() error = %v", err)
+ 	}
+ 	c.queue.Done(key)
+@@ -360,7 +360,7 @@
+ 
+ 	// waiting for a single expected route, will do nothing
+ 	key, _ = c.queue.Get()
+-	if err := c.sync(key.(queueKey)); err != nil {
++	if err := c.sync(t.Context(), key.(queueKey)); err != nil {
+ 		t.Errorf("Controller.sync() error = %v", err)
+ 	}
+ 	c.queue.Done(key)
+@@ -375,7 +375,7 @@
+ 
+ 	// steady state, nothing has changed
+ 	key, _ = c.queue.Get()
+-	if err := c.sync(key.(queueKey)); err != nil {
++	if err := c.sync(t.Context(), key.(queueKey)); err != nil {
+ 		t.Errorf("Controller.sync() error = %v", err)
+ 	}
+ 	c.queue.Done(key)
+@@ -4196,7 +4196,7 @@
+ 				c.serviceLister = services
+ 			}
+ 
+-			if err := c.sync(tt.args); (err != nil) != tt.wantErr {
++			if err := c.sync(t.Context(), tt.args); (err != nil) != tt.wantErr {
+ 				t.Errorf("Controller.sync() error = %v, wantErr %v", err, tt.wantErr)
+ 			}
+ 
+diff --git a/deps/github.com/openshift/route-controller-manager/pkg/cmd/controller/ingress.go b/deps/github.com/openshift/route-controller-manager/pkg/cmd/controller/ingress.go
+--- a/deps/github.com/openshift/route-controller-manager/pkg/cmd/controller/ingress.go
++++ b/deps/github.com/openshift/route-controller-manager/pkg/cmd/controller/ingress.go
+@@ -12,7 +12,10 @@
+ )
+ 
+ func RunIngressToRouteController(ctx context.Context, controllerContext *EnhancedControllerContext) (bool, error) {
+-	clientConfig := controllerContext.ClientBuilder.ConfigOrDie(InfraIngressToRouteControllerServiceAccountName)
++	clientConfig, err := controllerContext.ClientBuilder.Config(InfraIngressToRouteControllerServiceAccountName)
++	if err != nil {
++		return false, err
++	}
+ 	coreClient, err := coreclient.NewForConfig(clientConfig)
+ 	if err != nil {
+ 		return false, err
+@@ -26,7 +29,7 @@
+ 		return false, err
+ 	}
+ 
+-	controller := ingress.NewController(
++	controller, err := ingress.NewController(
+ 		coreClient,
+ 		routeClient,
+ 		networkingClient,
+@@ -37,7 +40,10 @@
+ 		controllerContext.RouteInformers.Route().V1().Routes(),
+ 	)
+ 
+-	go controller.Run(5, ctx.Done())
++	if err != nil {
++		return false, err
++	}
++	controllerContext.Workers.Go(func() { controller.Run(ctx, 5) })
+ 
+ 	return true, nil
+ }
+diff --git a/deps/github.com/openshift/route-controller-manager/pkg/cmd/controller/interfaces.go b/deps/github.com/openshift/route-controller-manager/pkg/cmd/controller/interfaces.go
+--- a/deps/github.com/openshift/route-controller-manager/pkg/cmd/controller/interfaces.go
++++ b/deps/github.com/openshift/route-controller-manager/pkg/cmd/controller/interfaces.go
+@@ -31,6 +31,7 @@
+ 
+ 	KubernetesInformers informers.SharedInformerFactory
+ 	RouteInformers      routeinformer.SharedInformerFactory
++	Workers             sync.WaitGroup
+ 
+ 	informersStartedLock   sync.Mutex
+ 	informersStartedClosed bool
+diff --git a/deps/github.com/openshift/route-controller-manager/pkg/cmd/route-controller-manager/controller_manager.go b/deps/github.com/openshift/route-controller-manager/pkg/cmd/route-controller-manager/controller_manager.go
+--- a/deps/github.com/openshift/route-controller-manager/pkg/cmd/route-controller-manager/controller_manager.go
++++ b/deps/github.com/openshift/route-controller-manager/pkg/cmd/route-controller-manager/controller_manager.go
+@@ -2,6 +2,8 @@
+ 
+ import (
+ 	"context"
++	"fmt"
++
+ 	"k8s.io/klog/v2"
+ 
+ 	"github.com/openshift/library-go/pkg/controller/controllercmd"
+@@ -9,19 +11,35 @@
+ )
+ 
+ func RunRouteControllerManager(ctx context.Context, controllerContext *controllercmd.ControllerContext) error {
++	return RunRouteControllerManagerWithReady(ctx, controllerContext, nil)
++}
++
++// RunRouteControllerManagerWithReady closes ready after the controllers are initialized.
++func RunRouteControllerManagerWithReady(ctx context.Context, controllerContext *controllercmd.ControllerContext, ready chan<- struct{}) error {
+ 	config, err := asOpenshiftControllerManagerConfig(controllerContext.ComponentConfig)
+ 	if err != nil {
+ 		return err
+ 	}
+ 
+-	routeControllerManagerContext, err := controller.NewControllerContext(ctx, controllerContext, *config)
++	ctx, cancel := context.WithCancel(ctx)
++	routeCtx, err := controller.NewControllerContext(ctx, controllerContext, *config)
+ 	if err != nil {
+-		klog.Fatal(err)
++		cancel()
++		return err
++	}
++	defer func() {
++		cancel()
++		routeCtx.KubernetesInformers.Shutdown()
++		routeCtx.RouteInformers.Shutdown()
++		routeCtx.Workers.Wait()
++	}()
++	if err := startControllers(ctx, routeCtx); err != nil {
++		return err
+ 	}
+-	if err := startControllers(ctx, routeControllerManagerContext); err != nil {
+-		klog.Fatal(err)
++	routeCtx.StartInformers(ctx.Done())
++	if ready != nil && ctx.Err() == nil {
++		close(ready)
+ 	}
+-	routeControllerManagerContext.StartInformers(ctx.Done())
+ 
+ 	<-ctx.Done()
+ 	return nil
+@@ -36,8 +54,7 @@
+ 		klog.V(1).Infof("Starting %q", controllerName)
+ 		started, err := initFn(ctx, controllerContext)
+ 		if err != nil {
+-			klog.Fatalf("Error starting %q (%v)", controllerName, err)
+-			return err
++			return fmt.Errorf("starting %q: %w", controllerName, err)
+ 		}
+ 		if !started {
+ 			klog.Warningf("Skipping %q", controllerName)
+diff --git a/deps/github.com/openshift/route-controller-manager/pkg/route/ingress/metrics_test.go b/deps/github.com/openshift/route-controller-manager/pkg/route/ingress/metrics_test.go
+--- a/deps/github.com/openshift/route-controller-manager/pkg/route/ingress/metrics_test.go
++++ b/deps/github.com/openshift/route-controller-manager/pkg/route/ingress/metrics_test.go
+@@ -2,16 +2,21 @@
+ 
+ import (
+ 	"bytes"
++	"context"
+ 	"net/http"
+ 	"net/url"
+ 	"strings"
+ 	"testing"
+ 
+ 	routev1 "github.com/openshift/api/route/v1"
++	routefake "github.com/openshift/client-go/route/clientset/versioned/fake"
++	routeinformers "github.com/openshift/client-go/route/informers/externalversions"
+ 	"github.com/prometheus/client_golang/prometheus/promhttp"
+ 
+ 	networkingv1 "k8s.io/api/networking/v1"
+ 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/client-go/informers"
++	kubefake "k8s.io/client-go/kubernetes/fake"
+ 	"k8s.io/component-base/metrics/legacyregistry"
+ )
+ 
+@@ -380,3 +385,41 @@
+ 			`openshift_ingress_to_route_controller_ingress_without_class_name{name="ingress2",namespace="test"} 0`+"\n"+
+ 			`openshift_ingress_to_route_controller_ingress_without_class_name{name="ingress3",namespace="test"} 0`+"\n")
+ }
++
++func TestIngressMetricsAcrossControllerRuns(t *testing.T) {
++	for _, name := range []string{"first-run", "replacement-run"} {
++		t.Run(name, func(t *testing.T) {
++			kube := kubefake.NewSimpleClientset()
++			route := routefake.NewSimpleClientset()
++			kubeFactory := informers.NewSharedInformerFactory(kube, 0)
++			routeFactory := routeinformers.NewSharedInformerFactory(route, 0)
++			ingress := kubeFactory.Networking().V1().Ingresses()
++			if err := ingress.Informer().GetIndexer().Add(&networkingv1.Ingress{
++				ObjectMeta: metav1.ObjectMeta{Namespace: "restart-test", Name: name},
++			}); err != nil {
++				t.Fatal(err)
++			}
++			c, err := NewController(kube.CoreV1(), route.RouteV1(), kube.NetworkingV1(), ingress,
++				kubeFactory.Networking().V1().IngressClasses(), kubeFactory.Core().V1().Secrets(),
++				kubeFactory.Core().V1().Services(), routeFactory.Route().V1().Routes())
++			if err != nil {
++				t.Fatal(err)
++			}
++			t.Cleanup(func() {
++				ctx, cancel := context.WithCancel(context.Background())
++				cancel()
++				c.Run(ctx, 1)
++			})
++
++			rw := &fakeResponseWriter{header: http.Header{}}
++			promhttp.HandlerFor(legacyregistry.DefaultGatherer, promhttp.HandlerOpts{ErrorHandling: promhttp.HTTPErrorOnError}).ServeHTTP(rw, &http.Request{URL: &url.URL{Path: "/metrics"}})
++			metric := "openshift_ingress_to_route_controller_ingress_without_class_name{name=\"" + name + "\",namespace=\"restart-test\"} 1"
++			if !strings.Contains(rw.String(), metric) {
++				t.Fatalf("missing metric from the current controller: %s", metric)
++			}
++			if name == "replacement-run" && strings.Contains(rw.String(), `name="first-run",namespace="restart-test"`) {
++				t.Fatal("old controller's ingress metric remains registered")
++			}
++		})
++	}
++}

@@ -2,6 +2,8 @@ package openshift_controller_manager
 
 import (
 	"context"
+	"fmt"
+
 	"k8s.io/klog/v2"
 
 	"github.com/openshift/library-go/pkg/controller/controllercmd"
@@ -9,19 +11,35 @@ import (
 )
 
 func RunRouteControllerManager(ctx context.Context, controllerContext *controllercmd.ControllerContext) error {
+	return RunRouteControllerManagerWithReady(ctx, controllerContext, nil)
+}
+
+// RunRouteControllerManagerWithReady closes ready after the controllers are initialized.
+func RunRouteControllerManagerWithReady(ctx context.Context, controllerContext *controllercmd.ControllerContext, ready chan<- struct{}) error {
 	config, err := asOpenshiftControllerManagerConfig(controllerContext.ComponentConfig)
 	if err != nil {
 		return err
 	}
 
-	routeControllerManagerContext, err := controller.NewControllerContext(ctx, controllerContext, *config)
+	ctx, cancel := context.WithCancel(ctx)
+	routeCtx, err := controller.NewControllerContext(ctx, controllerContext, *config)
 	if err != nil {
-		klog.Fatal(err)
+		cancel()
+		return err
 	}
-	if err := startControllers(ctx, routeControllerManagerContext); err != nil {
-		klog.Fatal(err)
+	defer func() {
+		cancel()
+		routeCtx.KubernetesInformers.Shutdown()
+		routeCtx.RouteInformers.Shutdown()
+		routeCtx.Workers.Wait()
+	}()
+	if err := startControllers(ctx, routeCtx); err != nil {
+		return err
 	}
-	routeControllerManagerContext.StartInformers(ctx.Done())
+	routeCtx.StartInformers(ctx.Done())
+	if ready != nil && ctx.Err() == nil {
+		close(ready)
+	}
 
 	<-ctx.Done()
 	return nil
@@ -36,8 +54,7 @@ func startControllers(ctx context.Context, controllerContext *controller.Enhance
 		klog.V(1).Infof("Starting %q", controllerName)
 		started, err := initFn(ctx, controllerContext)
 		if err != nil {
-			klog.Fatalf("Error starting %q (%v)", controllerName, err)
-			return err
+			return fmt.Errorf("starting %q: %w", controllerName, err)
 		}
 		if !started {
 			klog.Warningf("Skipping %q", controllerName)

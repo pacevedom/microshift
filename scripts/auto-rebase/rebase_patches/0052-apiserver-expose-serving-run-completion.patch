@@ -1,0 +1,44 @@
+diff --git a/deps/github.com/openshift/kubernetes/staging/src/k8s.io/apiserver/pkg/server/genericapiserver.go b/deps/github.com/openshift/kubernetes/staging/src/k8s.io/apiserver/pkg/server/genericapiserver.go
+--- a/deps/github.com/openshift/kubernetes/staging/src/k8s.io/apiserver/pkg/server/genericapiserver.go
++++ b/deps/github.com/openshift/kubernetes/staging/src/k8s.io/apiserver/pkg/server/genericapiserver.go
+@@ -538,6 +538,7 @@
+ // |                               |
+ // |      HTTPServerStoppedListening (httpServerStoppedListeningCh)
+ func (s preparedGenericAPIServer) RunWithContext(ctx context.Context) error {
++	defer s.lifecycleSignals.RunFinished.Signal()
+ 	stopCh := ctx.Done()
+ 	delayedStopCh := s.lifecycleSignals.AfterShutdownDelayDuration
+ 	shutdownInitiatedCh := s.lifecycleSignals.ShutdownInitiated
+@@ -782,6 +783,11 @@
+ 	return nil
+ }
+ 
++// RunFinished is closed when the serving run returns, including on startup failure.
++func (s *GenericAPIServer) RunFinished() <-chan struct{} {
++	return s.lifecycleSignals.RunFinished.Signaled()
++}
++
+ // NonBlockingRun spawns the secure http server. An error is
+ // returned if the secure port cannot be listened on.
+ // The returned channel is closed when the (asynchronous) termination is finished.
+diff --git a/deps/github.com/openshift/kubernetes/staging/src/k8s.io/apiserver/pkg/server/lifecycle_signals.go b/deps/github.com/openshift/kubernetes/staging/src/k8s.io/apiserver/pkg/server/lifecycle_signals.go
+--- a/deps/github.com/openshift/kubernetes/staging/src/k8s.io/apiserver/pkg/server/lifecycle_signals.go
++++ b/deps/github.com/openshift/kubernetes/staging/src/k8s.io/apiserver/pkg/server/lifecycle_signals.go
+@@ -145,6 +145,9 @@
+ 	// HTTP Server has stopped listening to the underlying socket.
+ 	HTTPServerStoppedListening lifecycleSignal
+ 
++	// RunFinished is signaled when the serving run returns.
++	RunFinished lifecycleSignal
++
+ 	// HasBeenReady is signaled when the readyz endpoint succeeds for the first time.
+ 	HasBeenReady lifecycleSignal
+ 
+@@ -173,6 +176,7 @@
+ 		NotAcceptingNewRequest:     newNamedChannelWrapper("NotAcceptingNewRequest", clock),
+ 		InFlightRequestsDrained:    newNamedChannelWrapper("InFlightRequestsDrained", clock),
+ 		HTTPServerStoppedListening: newNamedChannelWrapper("HTTPServerStoppedListening", clock),
++		RunFinished:                newNamedChannelWrapper("RunFinished", clock),
+ 		HasBeenReady:               newNamedChannelWrapper("HasBeenReady", clock),
+ 		MuxAndDiscoveryComplete:    newNamedChannelWrapper("MuxAndDiscoveryComplete", clock),
+ 	}

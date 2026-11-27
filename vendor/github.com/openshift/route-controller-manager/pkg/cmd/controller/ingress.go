@@ -12,7 +12,10 @@ import (
 )
 
 func RunIngressToRouteController(ctx context.Context, controllerContext *EnhancedControllerContext) (bool, error) {
-	clientConfig := controllerContext.ClientBuilder.ConfigOrDie(InfraIngressToRouteControllerServiceAccountName)
+	clientConfig, err := controllerContext.ClientBuilder.Config(InfraIngressToRouteControllerServiceAccountName)
+	if err != nil {
+		return false, err
+	}
 	coreClient, err := coreclient.NewForConfig(clientConfig)
 	if err != nil {
 		return false, err
@@ -26,7 +29,7 @@ func RunIngressToRouteController(ctx context.Context, controllerContext *Enhance
 		return false, err
 	}
 
-	controller := ingress.NewController(
+	controller, err := ingress.NewController(
 		coreClient,
 		routeClient,
 		networkingClient,
@@ -37,7 +40,10 @@ func RunIngressToRouteController(ctx context.Context, controllerContext *Enhance
 		controllerContext.RouteInformers.Route().V1().Routes(),
 	)
 
-	go controller.Run(5, ctx.Done())
+	if err != nil {
+		return false, err
+	}
+	controllerContext.Workers.Go(func() { controller.Run(ctx, 5) })
 
 	return true, nil
 }
