@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/openshift/microshift/pkg/servicemanager/startuprecorder"
@@ -60,40 +61,36 @@ func TestAddService(t *testing.T) {
 	}
 }
 
-func TestRunToCompletion(t *testing.T) {
-	var wg sync.WaitGroup
-	defer wg.Wait()
+func TestRunStaysAvailableAfterScopedStop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := NewServiceManager(startuprecorder.New())
+		require.NoError(t, m.AddService(NewGenericService("initializer", nil, func(_ context.Context, ready chan<- struct{}, stopped chan<- struct{}) error {
+			close(ready)
+			close(stopped)
+			return nil
+		})))
+		require.NoError(t, m.AddService(NewGenericService("leaf", []string{"initializer"}, func(ctx context.Context, ready chan<- struct{}, stopped chan<- struct{}) error {
+			defer close(stopped)
+			close(ready)
+			<-ctx.Done()
+			return ctx.Err()
+		})))
 
-	var runToCompletionFunc = func(ctx context.Context, ready chan<- struct{}, stopped chan<- struct{}) error {
-		defer close(stopped)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ready, stopped := make(chan struct{}), make(chan struct{})
+		result := make(chan error, 1)
+		go func() { result <- m.Run(ctx, ready, stopped) }()
+		<-ready
 
-		<-time.After(time.Second)
-		close(ready)
-		<-time.After(time.Second)
-		wg.Done()
+		require.NoError(t, m.StopServices(t.Context(), "leaf"))
+		synctest.Wait()
+		require.False(t, sigchannel.IsClosed(stopped), "a scoped stop must not end the service manager")
 
-		return nil
-	}
-
-	s := startuprecorder.New()
-	m := NewServiceManager(s)
-	assert.NoError(t, m.AddService(NewGenericService("foo", nil, runToCompletionFunc)))
-	assert.NoError(t, m.AddService(NewGenericService("bar", []string{"foo"}, runToCompletionFunc)))
-	wg.Add(2)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	ready, stopped := make(chan struct{}), make(chan struct{})
-	if err := m.Run(ctx, ready, stopped); err != nil {
-		t.Errorf("error running %s: %v", m.Name(), err)
-	}
-	if !sigchannel.IsClosed(ready) {
-		t.Errorf("ready channel not closed after completing service manager")
-	}
-	if !sigchannel.IsClosed(stopped) {
-		t.Errorf("stopped channel not closed after completing service manager")
-	}
+		cancel()
+		require.ErrorIs(t, <-result, context.Canceled)
+		require.True(t, sigchannel.IsClosed(stopped))
+	})
 }
 
 func TestRunCancellation(t *testing.T) {

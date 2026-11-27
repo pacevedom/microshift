@@ -15,6 +15,7 @@ import (
 
 type serviceRun struct {
 	cancel  context.CancelFunc
+	ready   <-chan struct{}
 	stopped <-chan struct{}
 }
 
@@ -28,7 +29,8 @@ type ServiceManager struct {
 
 	errChan chan error
 
-	stopMu sync.Mutex // Serializes scoped stops and protects runs.
+	stopMu sync.Mutex   // Serializes stop operations.
+	runsMu sync.RWMutex // Protects the current runs.
 	runs   map[string]serviceRun
 }
 
@@ -94,6 +96,8 @@ func (m *ServiceManager) stopServices(ctx context.Context, names []string) error
 		return fmt.Errorf("a service stop is already in progress")
 	}
 	defer m.stopMu.Unlock()
+	m.runsMu.RLock()
+	defer m.runsMu.RUnlock()
 	if m.runs == nil {
 		return fmt.Errorf("services are not ready")
 	}
@@ -190,59 +194,64 @@ func (m *ServiceManager) stopServices(ctx context.Context, names []string) error
 func (m *ServiceManager) Run(ctx context.Context, ready chan<- struct{}, stopped chan<- struct{}) error {
 	defer close(stopped)
 
-	services := m.services
-
-	m.startRec.ServiceCount = len(services)
-	// No need for topological sorting here as long as we enforce order while adding services.
-	// services, err := m.topoSort(services)
-	// if err != nil {
-	// 	fmt.Error("error: %v", err)
-	// }
-
-	readyMap := make(map[string]<-chan struct{}, len(services))
-	runs := make(map[string]serviceRun, len(services))
-	stoppedChannels := make([]<-chan struct{}, 0, len(services))
-
-	for _, service := range services {
-		// Compile a list of ready channels of the service's dependencies (if any).
-		depsReadyList := make([]<-chan struct{}, 0, len(service.Dependencies()))
-		for _, dependency := range service.Dependencies() {
-			depsReadyList = append(depsReadyList, readyMap[dependency])
-		}
-
-		// Wait until all of the service's dependencies signalled readiness.
-		// If the context gets canceled before, return immediately.
-		select {
-		case <-sigchannel.And(depsReadyList):
-		case <-ctx.Done():
-			// Wait for all services to stop before returning
-			// so MicroShift doesn't quit abruptly
-			<-sigchannel.And(stoppedChannels)
-			return ctx.Err()
-		}
-
-		serviceReady, run := m.asyncRun(ctx, service)
-		name := service.Name()
-		readyMap[name] = serviceReady
-		runs[name] = run
-		stoppedChannels = append(stoppedChannels, run.stopped)
+	m.startRec.ServiceCount = len(m.services)
+	runs := make(map[string]serviceRun, len(m.services))
+	if err := m.startServices(ctx, runs); err != nil {
+		waitForStops(runs)
+		return err
 	}
 
-	// If we receive readiness signals from all services, signal readiness of manager
-	go func() {
-		<-sigchannel.And(values(readyMap))
-		m.stopMu.Lock()
-		m.runs = runs
-		m.stopMu.Unlock()
-		close(ready)
-	}()
+	m.runsMu.Lock()
+	m.runs = runs
+	m.runsMu.Unlock()
+	close(ready)
 
-	// Stop manager when all services stopped
-	<-sigchannel.And(stoppedChannels)
+	// Scoped stops may leave no running services. Keep the manager available
+	// until its parent requests shutdown, then wait for the current runs.
+	<-ctx.Done()
+	m.runsMu.RLock()
+	defer m.runsMu.RUnlock()
+	waitForStops(m.runs)
 	return ctx.Err()
 }
 
-func (m *ServiceManager) asyncRun(ctx context.Context, service Service) (<-chan struct{}, serviceRun) {
+func (m *ServiceManager) startServices(ctx context.Context, runs map[string]serviceRun) error {
+	// AddService registers services in dependency order.
+	for _, service := range m.services {
+		for _, dependency := range service.Dependencies() {
+			if err := waitForReady(ctx, runs[dependency].ready); err != nil {
+				return err
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		runs[service.Name()] = m.asyncRun(ctx, service)
+	}
+
+	for _, run := range runs {
+		if err := waitForReady(ctx, run.ready); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+func waitForReady(ctx context.Context, ready <-chan struct{}) error {
+	select {
+	case <-ready:
+	case <-ctx.Done():
+	}
+	return ctx.Err()
+}
+
+func waitForStops(runs map[string]serviceRun) {
+	for _, run := range runs {
+		<-run.stopped
+	}
+}
+
+func (m *ServiceManager) asyncRun(ctx context.Context, service Service) serviceRun {
 	ctx, cancel := context.WithCancel(ctx)
 	ready, stopped := make(chan struct{}), make(chan struct{})
 
@@ -263,7 +272,13 @@ func (m *ServiceManager) asyncRun(ctx context.Context, service Service) (<-chan 
 			klog.InfoS("SERVICE STARTING", "service", service.Name())
 			svcStart := time.Now()
 			go func() {
-				<-ready
+				select {
+				case <-ready:
+				case <-ctx.Done():
+					if !sigchannel.IsClosed(ready) {
+						return
+					}
+				}
 				m.startRec.ServiceReady(service.Name(), service.Dependencies(), svcStart)
 			}()
 			go func() {
@@ -279,15 +294,7 @@ func (m *ServiceManager) asyncRun(ctx context.Context, service Service) (<-chan 
 			}
 		}()
 	})
-	return ready, serviceRun{cancel: cancel, stopped: stopped}
-}
-
-func values(m map[string]<-chan struct{}) []<-chan struct{} {
-	values := make([]<-chan struct{}, 0, len(m))
-	for _, v := range m {
-		values = append(values, v)
-	}
-	return values
+	return serviceRun{cancel: cancel, ready: ready, stopped: stopped}
 }
 
 //---- topological sorting of directed acyclic graphs via DFS traversal -----

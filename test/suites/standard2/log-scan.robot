@@ -78,7 +78,7 @@ Scan Service Startup Journal
     [Arguments]    ${check_forbidden}=True
     IF    ${check_forbidden}    Should Not Find Forbidden
     Should Not Find Cannot Patch Resource
-    Services Should Not Timeout When Stopping
+    Services Should Stop Gracefully
     API Server Shutdown Should Follow Manager Order
     Should Find Etcd Is Ready
     Should Find MicroShift Is Ready
@@ -92,8 +92,9 @@ Should Not Find Cannot Patch Resource
     [Documentation]    Logs should not say "cannot patch resource"
     Pattern Should Not Appear In Log Output    ${CURSOR}    cannot patch resource
 
-Services Should Not Timeout When Stopping
-    [Documentation]    Logs should not say "Timed out waiting for services to stop"
+Services Should Stop Gracefully
+    [Documentation]    MicroShift should log that shutdown completed without hitting its timeout.
+    Pattern Should Appear In Log Output    ${CURSOR}    MICROSHIFT STOPPED
     Pattern Should Not Appear In Log Output    ${CURSOR}    MICROSHIFT STOP TIMED OUT
 
 API Server Shutdown Should Follow Manager Order

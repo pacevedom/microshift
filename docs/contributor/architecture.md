@@ -130,6 +130,8 @@ The embedded API server drains when its service context is canceled, not when th
 
 After startup, `ServiceManager.StopServices` can stop an explicit set of registered services with the same dependency ordering without canceling the parent context. If the caller's context expires, stops already requested continue but the manager does not cancel any remaining services. This operation does not select dependents or start replacements.
 
+Every service run has its own child context and readiness and completion channels. Canceling the child requests a stop; the completion channel signals that teardown finished. Readiness belongs to that run only: it is not reset or treated as proof that the service is still running. The manager stays available after scoped stops, even if no services are left running, and waits for its current runs to finish when the shared parent context is canceled.
+
 ## Certificate Renewal Transactions
 
 The renewal CLI stages new certificates without replacing active files.
