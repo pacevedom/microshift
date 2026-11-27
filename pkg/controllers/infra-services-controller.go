@@ -23,16 +23,15 @@ import (
 	"github.com/openshift/microshift/pkg/assets"
 	"github.com/openshift/microshift/pkg/components"
 	"github.com/openshift/microshift/pkg/config"
+	"github.com/openshift/microshift/pkg/servicemanager"
 )
 
 type InfrastructureServicesManager struct {
 	cfg *config.Config
 }
 
-func NewInfrastructureServices(cfg *config.Config) *InfrastructureServicesManager {
-	s := &InfrastructureServicesManager{}
-	s.cfg = cfg
-	return s
+func (*InfrastructureServicesManager) PrepareRun(_ context.Context, cfg *config.Config) (servicemanager.Runner, error) {
+	return &InfrastructureServicesManager{cfg: cfg}, nil
 }
 
 func (s *InfrastructureServicesManager) Name() string { return "infrastructure-services-manager" }

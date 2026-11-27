@@ -18,12 +18,14 @@ package sysconfwatch
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"os"
 	"syscall"
 	"time"
 
 	"github.com/openshift/microshift/pkg/config"
+	"github.com/openshift/microshift/pkg/servicemanager"
 	"github.com/openshift/microshift/pkg/util"
 	"golang.org/x/sys/unix"
 	"k8s.io/klog/v2"
@@ -37,33 +39,15 @@ type SysConfWatchController struct {
 	NodeIPv6     string
 	userNodeIP   string
 	userNodeIPv6 string
-	timerFd      int
 }
 
-func NewSysConfWatchController(cfg *config.Config) *SysConfWatchController {
-	// Create a realtime clock timer with asynchronous read support
-	fd, err := unix.TimerfdCreate(unix.CLOCK_REALTIME, unix.TFD_CLOEXEC|unix.TFD_NONBLOCK)
-	if err != nil {
-		klog.Fatalf("failed to create a realtime clock timer %v", err)
-	}
-
-	// Set the time interval into distant future
-	var ptime = &unix.ItimerSpec{
-		Interval: unix.Timespec{Sec: math.MaxInt64, Nsec: 0},
-		Value:    unix.Timespec{Sec: 0, Nsec: 0},
-	}
-	// Start the timer with cancelation if the clock is reset elsewhere
-	err = unix.TimerfdSettime(fd, unix.TFD_TIMER_ABSTIME|unix.TFD_TIMER_CANCEL_ON_SET, ptime, nil)
-	if err != nil {
-		klog.Fatalf("failed to start a realtime clock timer %v", err)
-	}
+func (s *SysConfWatchController) PrepareRun(_ context.Context, cfg *config.Config) (servicemanager.Runner, error) {
 	return &SysConfWatchController{
 		NodeIP:       cfg.Node.NodeIP,
 		NodeIPv6:     cfg.Node.NodeIPV6,
 		userNodeIP:   cfg.UserNodeIP(),
 		userNodeIPv6: cfg.UserNodeIPv6(),
-		timerFd:      fd,
-	}
+	}, nil
 }
 
 func (s *SysConfWatchController) Name() string { return "sysconfwatch-controller" }
@@ -105,6 +89,24 @@ func sendSigterm() {
 
 func (c *SysConfWatchController) Run(ctx context.Context, ready chan<- struct{}, stopped chan<- struct{}) error {
 	defer close(stopped)
+
+	// Create a realtime clock timer with asynchronous read support.
+	fd, err := unix.TimerfdCreate(unix.CLOCK_REALTIME, unix.TFD_CLOEXEC|unix.TFD_NONBLOCK)
+	if err != nil {
+		return fmt.Errorf("failed to create a realtime clock timer: %w", err)
+	}
+	defer func() { _ = unix.Close(fd) }()
+
+	// Set the time interval into the distant future and request cancellation if
+	// the clock is reset elsewhere.
+	ptime := &unix.ItimerSpec{
+		Interval: unix.Timespec{Sec: math.MaxInt64, Nsec: 0},
+		Value:    unix.Timespec{Sec: 0, Nsec: 0},
+	}
+	if err := unix.TimerfdSettime(fd, unix.TFD_TIMER_ABSTIME|unix.TFD_TIMER_CANCEL_ON_SET, ptime, nil); err != nil {
+		return fmt.Errorf("failed to start a realtime clock timer: %w", err)
+	}
+
 	ticker := time.NewTicker(sysConfigCheckInterval)
 	defer ticker.Stop()
 
@@ -148,7 +150,7 @@ func (c *SysConfWatchController) Run(ctx context.Context, ready chan<- struct{},
 
 			// Check the clock change by initiating an asynchronous read operation on the timer object
 			// When the clock is reset, the read operation returns with the ECANCELED error code
-			_, err = unix.Read(c.timerFd, buf)
+			_, err = unix.Read(fd, buf)
 			if err == unix.ECANCELED {
 				// Take a snapshot of the current system and monototic clocks
 				stimeCur, mtimeCur := getSysMonTimes()

@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 
 	"github.com/openshift/microshift/pkg/config"
+	"github.com/openshift/microshift/pkg/servicemanager"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clientv1 "k8s.io/client-go/kubernetes/typed/core/v1"
@@ -38,10 +39,8 @@ type ClusterID struct {
 	cfg *config.Config
 }
 
-func NewClusterID(cfg *config.Config) *ClusterID {
-	s := &ClusterID{}
-	s.cfg = cfg
-	return s
+func (*ClusterID) PrepareRun(_ context.Context, cfg *config.Config) (servicemanager.Runner, error) {
+	return &ClusterID{cfg: cfg}, nil
 }
 
 func (s *ClusterID) Name() string { return "cluster-id-manager" }

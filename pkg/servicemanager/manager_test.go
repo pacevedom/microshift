@@ -8,6 +8,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/openshift/microshift/pkg/config"
 	"github.com/openshift/microshift/pkg/servicemanager/startuprecorder"
 	"github.com/openshift/microshift/pkg/util/sigchannel"
 	"github.com/stretchr/testify/assert"
@@ -61,6 +62,74 @@ func TestAddService(t *testing.T) {
 	}
 }
 
+type preparingService struct {
+	*GenericService
+	prepare func(*config.Config) (Runner, error)
+}
+
+func (s preparingService) PrepareRun(_ context.Context, cfg *config.Config) (Runner, error) {
+	return s.prepare(cfg)
+}
+
+func TestRunUsesPreparedConfig(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := NewServiceManager(startuprecorder.New())
+		cfg := &config.Config{}
+		cfg.Etcd.MemoryLimitMB = 256
+		value := make(chan uint64, 1)
+		require.NoError(t, m.AddService(preparingService{
+			GenericService: NewGenericService("configured", nil, nil),
+			prepare: func(cfg *config.Config) (Runner, error) {
+				limit := cfg.Etcd.MemoryLimitMB
+				return RunFunc(func(ctx context.Context, ready, stopped chan<- struct{}) error {
+					defer close(stopped)
+					value <- limit
+					close(ready)
+					<-ctx.Done()
+					return ctx.Err()
+				}), nil
+			},
+		}))
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ready, stopped := make(chan struct{}), make(chan struct{})
+		result := make(chan error, 1)
+		go func() { result <- m.Run(ctx, cfg, ready, stopped) }()
+		<-ready
+		require.Equal(t, uint64(256), <-value)
+		cancel()
+		require.ErrorIs(t, <-result, context.Canceled)
+	})
+}
+
+func TestPreparationErrorPreventsStartup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := NewServiceManager(startuprecorder.New())
+		launched := make(chan struct{})
+		require.NoError(t, m.AddService(NewGenericService("first", nil, func(_ context.Context, ready, stopped chan<- struct{}) error {
+			defer close(stopped)
+			close(launched)
+			close(ready)
+			return nil
+		})))
+		configErr := errors.New("invalid configuration")
+		require.NoError(t, m.AddService(preparingService{
+			GenericService: NewGenericService("invalid", nil, nil),
+			prepare:        func(*config.Config) (Runner, error) { return nil, configErr },
+		}))
+
+		ready, stopped := make(chan struct{}), make(chan struct{})
+		err := m.Run(t.Context(), &config.Config{}, ready, stopped)
+		require.ErrorIs(t, err, configErr)
+		require.ErrorContains(t, err, `"invalid"`)
+		synctest.Wait()
+		require.False(t, sigchannel.IsClosed(launched), "a failed preparation must not leave a partially started manager")
+		require.False(t, sigchannel.IsClosed(ready))
+		require.True(t, sigchannel.IsClosed(stopped))
+	})
+}
+
 func TestRunStaysAvailableAfterScopedStop(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m := NewServiceManager(startuprecorder.New())
@@ -80,7 +149,7 @@ func TestRunStaysAvailableAfterScopedStop(t *testing.T) {
 		defer cancel()
 		ready, stopped := make(chan struct{}), make(chan struct{})
 		result := make(chan error, 1)
-		go func() { result <- m.Run(ctx, ready, stopped) }()
+		go func() { result <- m.Run(ctx, &config.Config{}, ready, stopped) }()
 		<-ready
 
 		require.NoError(t, m.StopServices(t.Context(), "leaf"))
@@ -117,7 +186,7 @@ func TestRunCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	ready, stopped := make(chan struct{}), make(chan struct{})
 	go func() {
-		assert.Error(t, m.Run(ctx, ready, stopped))
+		assert.Error(t, m.Run(ctx, &config.Config{}, ready, stopped))
 	}()
 
 	select {
@@ -168,7 +237,7 @@ func TestStopServices(t *testing.T) {
 			require.NoError(t, m.AddService(NewGenericService("unrelated", nil, recordContext(&unrelatedCtx))))
 
 			ready, stopped := make(chan struct{}), make(chan struct{})
-			go func() { _ = m.Run(ctx, ready, stopped) }()
+			go func() { _ = m.Run(ctx, &config.Config{}, ready, stopped) }()
 			defer func() {
 				cancel()
 				finishDependent()
@@ -265,7 +334,7 @@ func TestStopAllParallel(t *testing.T) {
 	slow := add("slow", []string{"initializer"}, releaseSlow)
 
 	ready, stopped := make(chan struct{}), make(chan struct{})
-	go func() { _ = m.Run(runCtx, ready, stopped) }()
+	go func() { _ = m.Run(runCtx, &config.Config{}, ready, stopped) }()
 	defer func() {
 		cancelRun()
 		select {
@@ -340,7 +409,7 @@ func TestRunToServiceCrash(t *testing.T) {
 	cancelOnError(cancel, m.ErrChan(), ctx)
 
 	ready, stopped := make(chan struct{}), make(chan struct{})
-	if err := m.Run(ctx, ready, stopped); err == nil {
+	if err := m.Run(ctx, &config.Config{}, ready, stopped); err == nil {
 		t.Errorf("an error from bar-crash was expected %s: %v", m.Name(), err)
 	}
 
@@ -394,7 +463,7 @@ func TestRunToServicePanic(t *testing.T) {
 	cancelOnError(cancel, m.ErrChan(), ctx)
 
 	ready, stopped := make(chan struct{}), make(chan struct{})
-	if err := m.Run(ctx, ready, stopped); err == nil {
+	if err := m.Run(ctx, &config.Config{}, ready, stopped); err == nil {
 		t.Errorf("an error from bar-panic was expected %s: %v", m.Name(), err)
 	}
 

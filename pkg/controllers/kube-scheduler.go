@@ -21,8 +21,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 
 	"github.com/openshift/microshift/pkg/config"
+	"github.com/openshift/microshift/pkg/servicemanager"
 	"github.com/openshift/microshift/pkg/util"
 	"github.com/openshift/microshift/pkg/util/cryptomaterial"
 
@@ -33,57 +36,52 @@ import (
 
 type KubeScheduler struct {
 	options    *schedulerOptions.Options
-	kubeconfig string
-}
-
-func NewKubeScheduler(cfg *config.Config) *KubeScheduler {
-	s := &KubeScheduler{}
-	s.configure(cfg)
-	return s
+	configYAML []byte
 }
 
 func (s *KubeScheduler) Name() string           { return "kube-scheduler" }
 func (s *KubeScheduler) Dependencies() []string { return []string{"kube-apiserver"} }
 
-func (s *KubeScheduler) configure(cfg *config.Config) {
-	if err := s.writeConfig(cfg); err != nil {
-		klog.Fatalf("failed to write kube-scheduler config: %v", err)
-	}
-
-	s.options = schedulerOptions.NewOptions()
-	s.options.ConfigFile = filepath.Join(config.DataDir, "/resources/kube-scheduler/config/config.yaml")
-	s.options.Authentication.RemoteKubeConfigFile = cfg.KubeConfigPath(config.KubeScheduler)
-	s.options.Authorization.RemoteKubeConfigFile = cfg.KubeConfigPath(config.KubeScheduler)
-	s.options.SecureServing.MinTLSVersion = cfg.ApiServer.TLS.MinVersion
-	s.options.SecureServing.CipherSuites = cfg.ApiServer.TLS.CipherSuites
+func (s *KubeScheduler) PrepareRun(_ context.Context, cfg *config.Config) (servicemanager.Runner, error) {
+	kubeconfig := cfg.KubeConfigPath(config.KubeScheduler)
+	options := schedulerOptions.NewOptions()
+	options.ConfigFile = filepath.Join(config.DataDir, "resources", "kube-scheduler", "config", "config.yaml")
+	options.Authentication.RemoteKubeConfigFile = kubeconfig
+	options.Authorization.RemoteKubeConfigFile = kubeconfig
+	options.SecureServing.MinTLSVersion = cfg.ApiServer.TLS.MinVersion
+	options.SecureServing.CipherSuites = slices.Clone(cfg.ApiServer.TLS.CipherSuites)
 	// Use the same certificates as the apiserver for localhost communication
 	// to avoid creating new certificates just for this component having the same CN/SAN.
-	s.options.SecureServing.ServerCert.CertKey.CertFile = cryptomaterial.ServingCertPath(cryptomaterial.KubeAPIServerLocalhostServingCertDir(cryptomaterial.CertsDirectory(config.DataDir)))
-	s.options.SecureServing.ServerCert.CertKey.KeyFile = cryptomaterial.ServingKeyPath(cryptomaterial.KubeAPIServerLocalhostServingCertDir(cryptomaterial.CertsDirectory(config.DataDir)))
-	s.kubeconfig = cfg.KubeConfigPath(config.KubeScheduler)
-}
+	options.SecureServing.ServerCert.CertKey.CertFile = cryptomaterial.ServingCertPath(cryptomaterial.KubeAPIServerLocalhostServingCertDir(cryptomaterial.CertsDirectory(config.DataDir)))
+	options.SecureServing.ServerCert.CertKey.KeyFile = cryptomaterial.ServingKeyPath(cryptomaterial.KubeAPIServerLocalhostServingCertDir(cryptomaterial.CertsDirectory(config.DataDir)))
 
-func (s *KubeScheduler) writeConfig(cfg *config.Config) error {
-	leaderElect := "false"
-	if cfg.MultiNode.Enabled {
-		leaderElect = "true"
-	}
-	data := []byte(`apiVersion: kubescheduler.config.k8s.io/v1
+	configYAML := []byte(`apiVersion: kubescheduler.config.k8s.io/v1
 kind: KubeSchedulerConfiguration
 clientConnection:
-  kubeconfig: ` + cfg.KubeConfigPath(config.KubeScheduler) + `
+  kubeconfig: ` + kubeconfig + `
 leaderElection:
-  leaderElect: ` + leaderElect)
+  leaderElect: ` + strconv.FormatBool(cfg.MultiNode.Enabled))
 
-	path := filepath.Join(config.DataDir, "resources", "kube-scheduler", "config", "config.yaml")
-	if err := os.MkdirAll(filepath.Dir(path), os.FileMode(0700)); err != nil {
+	return &KubeScheduler{
+		options:    options,
+		configYAML: configYAML,
+	}, nil
+}
+
+func (s *KubeScheduler) writeConfig() error {
+	path := s.options.ConfigFile
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return fmt.Errorf("creating directory path %s: %w", path, err)
 	}
-	return os.WriteFile(path, data, 0400)
+	return os.WriteFile(path, s.configYAML, 0400)
 }
 
 func (s *KubeScheduler) Run(ctx context.Context, ready chan<- struct{}, stopped chan<- struct{}) error {
 	defer close(stopped)
+	if err := s.writeConfig(); err != nil {
+		return fmt.Errorf("failed to write kube-scheduler config: %w", err)
+	}
+
 	errorChannel := make(chan error, 1)
 
 	// run readiness check

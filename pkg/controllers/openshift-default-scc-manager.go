@@ -20,6 +20,7 @@ import (
 
 	"github.com/openshift/microshift/pkg/assets"
 	"github.com/openshift/microshift/pkg/config"
+	"github.com/openshift/microshift/pkg/servicemanager"
 	"k8s.io/klog/v2"
 )
 
@@ -27,10 +28,8 @@ type OpenShiftDefaultSCCManager struct {
 	cfg *config.Config
 }
 
-func NewOpenShiftDefaultSCCManager(cfg *config.Config) *OpenShiftDefaultSCCManager {
-	s := &OpenShiftDefaultSCCManager{}
-	s.cfg = cfg
-	return s
+func (*OpenShiftDefaultSCCManager) PrepareRun(_ context.Context, cfg *config.Config) (servicemanager.Runner, error) {
+	return &OpenShiftDefaultSCCManager{cfg: cfg}, nil
 }
 
 func (s *OpenShiftDefaultSCCManager) Name() string {

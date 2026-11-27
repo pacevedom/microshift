@@ -24,6 +24,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -49,6 +50,7 @@ import (
 	embedded "github.com/openshift/microshift/assets"
 	"github.com/openshift/microshift/pkg/config"
 	"github.com/openshift/microshift/pkg/config/apiserver"
+	"github.com/openshift/microshift/pkg/servicemanager"
 	"github.com/openshift/microshift/pkg/util"
 	"github.com/openshift/microshift/pkg/util/cryptomaterial"
 )
@@ -75,28 +77,63 @@ func init() {
 }
 
 type KubeAPIServer struct {
-	kasConfigBytes []byte
-	verbosity      int
-	configuration  *config.Config
-
-	masterURL        string
-	servingCAPath    string
-	advertiseAddress string
+	kasConfigBytes      []byte
+	verbosity           int
+	apiServer           config.ApiServer
+	network             config.Network
+	baseDomain          string
+	bootstrapKubeconfig string
+	auditPolicy         []byte
+	featureGateArgs     []string
+	servingCAPath       string
 }
 
-func NewKubeAPIServer(cfg *config.Config) *KubeAPIServer {
-	s := &KubeAPIServer{
-		configuration: cfg,
+func (s *KubeAPIServer) PrepareRun(_ context.Context, cfg *config.Config) (servicemanager.Runner, error) {
+	policy, err := apiserver.GetPolicy(cfg.ApiServer.AuditLog.Profile)
+	if err != nil {
+		return nil, fmt.Errorf("failed to configure kube-apiserver audit policy: %w", err)
 	}
-	return s
+	auditPolicy, err := yaml.Marshal(policy)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal kube-apiserver audit policy: %w", err)
+	}
+
+	featureGateArgs, err := cfg.ApiServer.FeatureGates.ToApiserverArgs()
+	if err != nil {
+		return nil, fmt.Errorf("failed to convert feature gates to CLI flags: %w", err)
+	}
+	enabledFeatureGates := sets.New(featureGateArgs...)
+	for _, fg := range config.RequiredFeatureGates {
+		enabledFeatureGates.Insert(fg + "=true")
+	}
+
+	apiServer := cfg.ApiServer
+	apiServer.FeatureGates = config.FeatureGates{} // Already captured in featureGateArgs.
+	apiServer.AdvertiseAddresses = slices.Clone(apiServer.AdvertiseAddresses)
+	apiServer.TLS.CipherSuites = slices.Clone(apiServer.TLS.CipherSuites)
+	apiServer.NamedCertificates = slices.Clone(apiServer.NamedCertificates)
+	for i := range apiServer.NamedCertificates {
+		apiServer.NamedCertificates[i].Names = slices.Clone(apiServer.NamedCertificates[i].Names)
+	}
+	network := cfg.Network
+	network.ClusterNetwork = slices.Clone(network.ClusterNetwork)
+	network.ServiceNetwork = slices.Clone(network.ServiceNetwork)
+
+	return &KubeAPIServer{
+		verbosity:           cfg.GetVerbosity(),
+		apiServer:           apiServer,
+		network:             network,
+		baseDomain:          cfg.DNS.BaseDomain,
+		bootstrapKubeconfig: cfg.BootstrapKubeConfigPath(),
+		auditPolicy:         auditPolicy,
+		featureGateArgs:     enabledFeatureGates.UnsortedList(),
+	}, nil
 }
 
 func (s *KubeAPIServer) Name() string           { return "kube-apiserver" }
 func (s *KubeAPIServer) Dependencies() []string { return []string{"etcd", "network-configuration"} }
 
-func (s *KubeAPIServer) configure(ctx context.Context, cfg *config.Config) error {
-	s.verbosity = cfg.GetVerbosity()
-
+func (s *KubeAPIServer) configure(ctx context.Context) error {
 	certsDir := cryptomaterial.CertsDirectory(config.DataDir)
 	kubeCSRSignerDir := cryptomaterial.CSRSignerCertDir(certsDir)
 	kubeletClientDir := cryptomaterial.KubeAPIServerToKubeletClientCertDir(certsDir)
@@ -108,13 +145,12 @@ func (s *KubeAPIServer) configure(ctx context.Context, cfg *config.Config) error
 	servingCert := cryptomaterial.ServingCertPath(serviceNetworkServingCertDir)
 	servingKey := cryptomaterial.ServingKeyPath(serviceNetworkServingCertDir)
 
-	if err := s.configureAuditPolicy(cfg); err != nil {
+	if err := s.writeAuditPolicy(); err != nil {
 		return fmt.Errorf("failed to configure kube-apiserver audit policy: %w", err)
 	}
 
-	s.masterURL = cfg.ApiServer.URL
 	s.servingCAPath = cryptomaterial.ServiceAccountTokenCABundlePath(certsDir)
-	s.advertiseAddress = cfg.ApiServer.AdvertiseAddresses[0]
+	advertiseAddress := s.apiServer.AdvertiseAddresses[0]
 
 	namedCerts := []configv1.NamedCertificate{
 		{
@@ -136,10 +172,10 @@ func (s *KubeAPIServer) configure(ctx context.Context, cfg *config.Config) error
 			},
 		},
 	}
-	if len(cfg.ApiServer.NamedCertificates) > 0 {
-		for _, namedCertsCfg := range cfg.ApiServer.NamedCertificates {
+	if len(s.apiServer.NamedCertificates) > 0 {
+		for _, namedCertsCfg := range s.apiServer.NamedCertificates {
 			//Validate the cert is non-destructive
-			certAllowed, err := util.IsCertAllowed(cfg.ApiServer.AdvertiseAddresses[0], cfg.Network.ClusterNetwork, cfg.Network.ServiceNetwork, namedCertsCfg.CertPath, namedCertsCfg.Names)
+			certAllowed, err := util.IsCertAllowed(advertiseAddress, s.network.ClusterNetwork, s.network.ServiceNetwork, namedCertsCfg.CertPath, namedCertsCfg.Names)
 			if err != nil {
 				klog.Warningf("Failed to read NamedCertificate from %s - ignoring: %v", namedCertsCfg.CertPath, err)
 				continue
@@ -164,29 +200,18 @@ func (s *KubeAPIServer) configure(ctx context.Context, cfg *config.Config) error
 		}
 	}
 
-	etcdServers, err := discoverEtcdServers(ctx, s.configuration.BootstrapKubeConfigPath())
+	etcdServers, err := discoverEtcdServers(ctx, s.bootstrapKubeconfig)
 	if err != nil {
 		return fmt.Errorf("failed to discover etcd servers: %w", err)
 	}
 
-	featureGateArgs, err := cfg.ApiServer.FeatureGates.ToApiserverArgs()
-	if err != nil {
-		return fmt.Errorf("failed to convert feature gates to CLI flags: %w", err)
-	}
-	// Inject required feature gates into the feature-gates argument.
-	enabledRequiredFGs := make(sets.Set[string], 0)
-	for _, fg := range config.RequiredFeatureGates {
-		enabledRequiredFGs.Insert(fg + "=true")
-	}
-	featureGateArgs = sets.New(featureGateArgs...).Union(enabledRequiredFGs).UnsortedList()
-
 	overrides := &kubecontrolplanev1.KubeAPIServerConfig{
 		APIServerArguments: map[string]kubecontrolplanev1.Arguments{
-			"advertise-address":             {s.advertiseAddress},
+			"advertise-address":             {advertiseAddress},
 			"audit-policy-file":             {filepath.Join(config.DataDir, "/resources/kube-apiserver-audit-policies/default.yaml")},
-			"audit-log-maxage":              {strconv.Itoa(cfg.ApiServer.AuditLog.MaxFileAge)},
-			"audit-log-maxbackup":           {strconv.Itoa(cfg.ApiServer.AuditLog.MaxFiles)},
-			"audit-log-maxsize":             {strconv.Itoa(cfg.ApiServer.AuditLog.MaxFileSize)},
+			"audit-log-maxage":              {strconv.Itoa(s.apiServer.AuditLog.MaxFileAge)},
+			"audit-log-maxbackup":           {strconv.Itoa(s.apiServer.AuditLog.MaxFiles)},
+			"audit-log-maxsize":             {strconv.Itoa(s.apiServer.AuditLog.MaxFileSize)},
 			"client-ca-file":                {clientCABundlePath},
 			"etcd-cafile":                   {cryptomaterial.CACertPath(cryptomaterial.EtcdSignerDir(certsDir))},
 			"etcd-certfile":                 {cryptomaterial.ClientCertPath(etcdClientCertDir)},
@@ -203,13 +228,13 @@ func (s *KubeAPIServer) configure(ctx context.Context, cfg *config.Config) error
 			// limitations. For this, we prefer using names and IPs as a fallback, supporting both single
 			// and multi node.
 			"kubelet-preferred-address-types": {"Hostname", "InternalIP"},
-			"service-cluster-ip-range":        {strings.Join(cfg.Network.ServiceNetwork, ",")},
+			"service-cluster-ip-range":        {strings.Join(s.network.ServiceNetwork, ",")},
 
 			"proxy-client-cert-file":           {cryptomaterial.ClientCertPath(aggregatorClientCertDir)},
 			"proxy-client-key-file":            {cryptomaterial.ClientKeyPath(aggregatorClientCertDir)},
 			"requestheader-client-ca-file":     {aggregatorCAPath},
 			"service-account-signing-key-file": {filepath.Join(config.DataDir, "/resources/kube-apiserver/secrets/service-account-key/service-account.key")},
-			"service-node-port-range":          {cfg.Network.ServiceNodePortRange},
+			"service-node-port-range":          {s.network.ServiceNodePortRange},
 			"tls-cert-file":                    {servingCert},
 			"tls-private-key-file":             {servingKey},
 			"disable-admission-plugins": {
@@ -232,7 +257,7 @@ func (s *KubeAPIServer) configure(ctx context.Context, cfg *config.Config) error
 			"enable-admission-plugins":              {},
 			"send-retry-after-while-not-ready-once": {"true"},
 			"shutdown-delay-duration":               {"0s"},
-			"feature-gates":                         featureGateArgs,
+			"feature-gates":                         s.featureGateArgs,
 		},
 		GenericAPIServerConfig: configv1.GenericAPIServerConfig{
 			AdmissionConfig: configv1.AdmissionConfig{
@@ -244,7 +269,7 @@ func (s *KubeAPIServer) configure(ctx context.Context, cfg *config.Config) error
 									APIVersion: "route.openshift.io/v1",
 									Kind:       "HostAssignmentAdmissionConfig",
 								},
-								Domain: "apps." + cfg.DNS.BaseDomain,
+								Domain: "apps." + s.baseDomain,
 							},
 						},
 					},
@@ -257,9 +282,9 @@ func (s *KubeAPIServer) configure(ctx context.Context, cfg *config.Config) error
 			},
 			ServingInfo: configv1.HTTPServingInfo{
 				ServingInfo: configv1.ServingInfo{
-					BindAddress:       net.JoinHostPort("0.0.0.0", strconv.Itoa(cfg.ApiServer.Port)),
-					MinTLSVersion:     cfg.ApiServer.TLS.MinVersion,
-					CipherSuites:      cfg.ApiServer.TLS.CipherSuites,
+					BindAddress:       net.JoinHostPort("0.0.0.0", strconv.Itoa(s.apiServer.Port)),
+					MinTLSVersion:     s.apiServer.TLS.MinVersion,
+					CipherSuites:      s.apiServer.TLS.CipherSuites,
 					NamedCertificates: namedCerts,
 				},
 			},
@@ -267,7 +292,7 @@ func (s *KubeAPIServer) configure(ctx context.Context, cfg *config.Config) error
 		ServiceAccountPublicKeyFiles: []string{
 			filepath.Join(config.DataDir, "/resources/kube-apiserver/secrets/service-account-key/service-account.pub"),
 		},
-		ServicesNodePortRange: cfg.Network.ServiceNodePortRange,
+		ServicesNodePortRange: s.network.ServiceNodePortRange,
 	}
 
 	overridesBytes, err := json.Marshal(overrides)
@@ -307,33 +332,25 @@ func (s *KubeAPIServer) configure(ctx context.Context, cfg *config.Config) error
 	return nil
 }
 
-func (s *KubeAPIServer) configureAuditPolicy(cfg *config.Config) error {
-	p, err := apiserver.GetPolicy(cfg.ApiServer.AuditLog.Profile)
-	if err != nil {
-		return err
-	}
+func (s *KubeAPIServer) writeAuditPolicy() error {
 	path := filepath.Join(config.DataDir, "resources", "kube-apiserver-audit-policies", "default.yaml")
 	if err := os.MkdirAll(filepath.Dir(path), os.FileMode(0700)); err != nil {
 		return err
 	}
-	data, err := yaml.Marshal(p)
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(path, data, 0400)
+	return os.WriteFile(path, s.auditPolicy, 0400)
 }
 
 func (s *KubeAPIServer) Run(ctx context.Context, ready chan<- struct{}, stopped chan<- struct{}) error {
-	if err := s.configure(ctx, s.configuration); err != nil {
+	defer close(stopped)
+	if err := s.configure(ctx); err != nil {
 		return fmt.Errorf("configuration failed: %w", err)
 	}
 
-	defer close(stopped)
 	errorChannel := make(chan error, 1)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	restConfig, err := clientcmd.BuildConfigFromFlags(s.masterURL, "")
+	restConfig, err := clientcmd.BuildConfigFromFlags(s.apiServer.URL, "")
 	if err != nil {
 		return err
 	}

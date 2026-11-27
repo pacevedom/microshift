@@ -43,7 +43,11 @@ func TestKCMDefaultConfigAsset(t *testing.T) {
 
 func TestConfigure(t *testing.T) {
 	cfg := config.NewDefault()
-	kcm := NewKubeControllerManager(context.TODO(), cfg)
+	runner, err := (&KubeControllerManager{}).PrepareRun(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kcm := runner.(*KubeControllerManager)
 
 	clusterSigningKey, clusterSigningCert := kcmClusterSigningCertKeyAndFile()
 	argsWant := []string{

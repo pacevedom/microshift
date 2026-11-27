@@ -42,7 +42,7 @@ type LoadbalancerServiceController struct {
 
 var _ servicemanager.Service = &LoadbalancerServiceController{}
 
-func NewLoadbalancerServiceController(cfg *config.Config) *LoadbalancerServiceController {
+func (c *LoadbalancerServiceController) PrepareRun(_ context.Context, cfg *config.Config) (servicemanager.Runner, error) {
 	ipAddresses := make([]string, 0, len(cfg.Ingress.ListenAddress))
 	nicNames := make([]string, 0, len(cfg.Ingress.ListenAddress))
 	for _, entry := range cfg.Ingress.ListenAddress {
@@ -59,7 +59,7 @@ func NewLoadbalancerServiceController(cfg *config.Config) *LoadbalancerServiceCo
 		KubeConfig:  cfg.KubeConfigPath(config.KubeAdmin),
 		Ipv4:        cfg.IsIPv4(),
 		Ipv6:        cfg.IsIPv6(),
-	}
+	}, nil
 }
 
 func (c *LoadbalancerServiceController) Name() string {

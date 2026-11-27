@@ -1,18 +1,25 @@
 package controllers
 
 import (
+	"context"
+
 	"github.com/fsnotify/fsnotify"
 	"github.com/openshift/microshift/pkg/config"
+	"github.com/openshift/microshift/pkg/servicemanager"
 )
 
 type HostsWatcherManager struct {
 	fileWatcher
 }
 
-func NewHostsWatcherManager(cfg *config.Config) *HostsWatcherManager {
+func (*HostsWatcherManager) Name() string { return "hosts-watcher-manager" }
+func (*HostsWatcherManager) Dependencies() []string {
+	return []string{"infrastructure-services-manager"}
+}
+
+func (s *HostsWatcherManager) PrepareRun(_ context.Context, cfg *config.Config) (servicemanager.Runner, error) {
 	return &HostsWatcherManager{fileWatcher{cfg: fileWatcherConfig{
-		serviceName:        "hosts-watcher-manager",
-		dependencies:       []string{"infrastructure-services-manager"},
+		serviceName:        s.Name(),
 		file:               cfg.DNS.Hosts.File,
 		kubeconfig:         cfg.KubeConfigPath(config.KubeAdmin),
 		enabled:            cfg.DNS.Hosts.Status == config.HostsStatusEnabled,
@@ -32,5 +39,5 @@ func NewHostsWatcherManager(cfg *config.Config) *HostsWatcherManager {
 		reAddOnCreate:    false,
 		mergeAnnotations: false,
 		deleteOnDisable:  true,
-	}}}
+	}}}, nil
 }

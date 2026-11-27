@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/openshift/microshift/pkg/config"
+	"github.com/openshift/microshift/pkg/servicemanager"
 	"github.com/openshift/microshift/pkg/util/cryptomaterial"
 	klog "k8s.io/klog/v2"
 
@@ -41,10 +42,10 @@ type EtcdService struct {
 	memoryLimit uint64
 }
 
-func NewEtcd(cfg *config.Config) *EtcdService {
+func (*EtcdService) PrepareRun(_ context.Context, cfg *config.Config) (servicemanager.Runner, error) {
 	return &EtcdService{
 		memoryLimit: cfg.Etcd.MemoryLimitMB,
-	}
+	}, nil
 }
 
 func (s *EtcdService) Name() string           { return "etcd" }

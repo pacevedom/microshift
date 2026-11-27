@@ -268,29 +268,29 @@ func RunMicroshift(cfg *config.Config) error {
 	// Establish the context we will use to control execution
 	runCtx, runCancel := context.WithCancel(context.Background())
 	m := servicemanager.NewServiceManager(startRec)
-	util.Must(m.AddService(node.NewNetworkConfiguration(cfg)))
-	util.Must(m.AddService(controllers.NewEtcd(cfg)))
-	util.Must(m.AddService(sysconfwatch.NewSysConfWatchController(cfg)))
-	util.Must(m.AddService(controllers.NewKubeAPIServer(cfg)))
-	util.Must(m.AddService(controllers.NewKubeScheduler(cfg)))
-	util.Must(m.AddService(controllers.NewKubeControllerManager(runCtx, cfg)))
-	util.Must(m.AddService(controllers.NewOpenShiftCRDManager(cfg)))
-	util.Must(m.AddService(controllers.NewRouteControllerManager(cfg)))
-	util.Must(m.AddService(controllers.NewOpenShiftDefaultSCCManager(cfg)))
-	util.Must(m.AddService(mdns.NewMicroShiftmDNSController(cfg)))
-	util.Must(m.AddService(controllers.NewClusterPolicyController(cfg)))
-	util.Must(m.AddService(controllers.NewInfrastructureServices(cfg)))
-	util.Must(m.AddService(controllers.NewVersionManager(cfg)))
-	util.Must(m.AddService(controllers.NewKubeletCAManager(cfg)))
-	util.Must(m.AddService(node.NewKubeletServer(cfg)))
-	util.Must(m.AddService(loadbalancerservice.NewLoadbalancerServiceController(cfg)))
-	util.Must(m.AddService(controllers.NewKubeStorageVersionMigrator(cfg)))
-	util.Must(m.AddService(controllers.NewClusterID(cfg)))
-	util.Must(m.AddService(controllers.NewTelemetryManager(cfg)))
-	util.Must(m.AddService(controllers.NewHostsWatcherManager(cfg)))
-	util.Must(m.AddService(controllers.NewDNSConfigurationWatcherManager(cfg)))
-	util.Must(m.AddService(gdp.NewGenericDevicePlugin(cfg)))
-	util.Must(m.AddService(c2cc.NewC2CCRouteManager(cfg)))
+	util.Must(m.AddService(&node.NetworkConfiguration{}))
+	util.Must(m.AddService(&controllers.EtcdService{}))
+	util.Must(m.AddService(&sysconfwatch.SysConfWatchController{}))
+	util.Must(m.AddService(&controllers.KubeAPIServer{}))
+	util.Must(m.AddService(&controllers.KubeScheduler{}))
+	util.Must(m.AddService(&controllers.KubeControllerManager{}))
+	util.Must(m.AddService(&controllers.OpenShiftCRDManager{}))
+	util.Must(m.AddService(&controllers.OCPRouteControllerManager{}))
+	util.Must(m.AddService(&controllers.OpenShiftDefaultSCCManager{}))
+	util.Must(m.AddService(&mdns.MicroShiftmDNSController{}))
+	util.Must(m.AddService(&controllers.ClusterPolicyController{}))
+	util.Must(m.AddService(&controllers.InfrastructureServicesManager{}))
+	util.Must(m.AddService(&controllers.VersionManager{}))
+	util.Must(m.AddService(&controllers.KubeletCAManager{}))
+	util.Must(m.AddService(&node.KubeletServer{}))
+	util.Must(m.AddService(&loadbalancerservice.LoadbalancerServiceController{}))
+	util.Must(m.AddService(&controllers.KubeStorageVersionMigrator{}))
+	util.Must(m.AddService(&controllers.ClusterID{}))
+	util.Must(m.AddService(&controllers.TelemetryManager{}))
+	util.Must(m.AddService(&controllers.HostsWatcherManager{}))
+	util.Must(m.AddService(&controllers.DNSConfigurationWatcherManager{}))
+	util.Must(m.AddService(&gdp.GenericDevicePlugin{}))
+	util.Must(m.AddService(&c2cc.C2CCRouteManager{}))
 
 	// Storing and clearing the env, so other components don't send the READY=1 until MicroShift is fully ready
 	notifySocket := os.Getenv("NOTIFY_SOCKET")
@@ -307,13 +307,16 @@ func RunMicroshift(cfg *config.Config) error {
 
 	// Start everything up
 	ready, stopped := make(chan struct{}), make(chan struct{})
+	managerResult := make(chan error, 1)
 	go func() {
 		klog.Infof("Started %s", m.Name())
-		if err := m.Run(runCtx, ready, stopped); err != nil {
+		err := m.Run(runCtx, cfg, ready, stopped)
+		if err != nil {
 			klog.Errorf("Stopped %s: %v", m.Name(), err)
 		} else {
 			klog.Infof("%s completed", m.Name())
 		}
+		managerResult <- err
 	}()
 
 	// Connect signal handler
@@ -362,6 +365,10 @@ func RunMicroshift(cfg *config.Config) error {
 		case err := <-m.ErrChan():
 			serviceErr = err
 			klog.Infof("Service error: %v", err)
+		}
+	case err := <-managerResult:
+		if runCtx.Err() == nil {
+			serviceErr = err
 		}
 	case <-sigTerm:
 		// A signal that comes in before we are ready is handled here.

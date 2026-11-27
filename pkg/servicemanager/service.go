@@ -3,9 +3,15 @@ package servicemanager
 import (
 	"context"
 	"fmt"
+
+	"github.com/openshift/microshift/pkg/config"
 )
 
 type RunFunc func(ctx context.Context, ready chan<- struct{}, stopped chan<- struct{}) error
+
+func (run RunFunc) Run(ctx context.Context, ready chan<- struct{}, stopped chan<- struct{}) error {
+	return run(ctx, ready, stopped)
+}
 
 type GenericService struct {
 	name string
@@ -24,12 +30,9 @@ func NewGenericService(name string, dependencies []string, run RunFunc) *Generic
 func (s *GenericService) Name() string           { return s.name }
 func (s *GenericService) Dependencies() []string { return s.deps }
 
-func (s *GenericService) Run(ctx context.Context, ready chan<- struct{}, stopped chan<- struct{}) error {
+func (s *GenericService) PrepareRun(_ context.Context, _ *config.Config) (Runner, error) {
 	if s.run == nil {
-		defer close(stopped)
-		defer close(ready)
-		return fmt.Errorf("no run function defined for '%s'", s.Name())
+		return nil, fmt.Errorf("no run function defined for '%s'", s.Name())
 	}
-
-	return s.run(ctx, ready, stopped)
+	return s.run, nil
 }

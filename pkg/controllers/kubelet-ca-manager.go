@@ -23,6 +23,7 @@ import (
 
 	"github.com/openshift/microshift/pkg/assets"
 	"github.com/openshift/microshift/pkg/config"
+	"github.com/openshift/microshift/pkg/servicemanager"
 	"github.com/openshift/microshift/pkg/util/cryptomaterial"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -51,10 +52,8 @@ type KubeletCAManager struct {
 	caCertData map[string]string
 }
 
-func NewKubeletCAManager(cfg *config.Config) *KubeletCAManager {
-	return &KubeletCAManager{
-		cfg: cfg,
-	}
+func (*KubeletCAManager) PrepareRun(_ context.Context, cfg *config.Config) (servicemanager.Runner, error) {
+	return &KubeletCAManager{cfg: cfg}, nil
 }
 
 func (s *KubeletCAManager) Name() string { return "kubelet-ca-manager" }

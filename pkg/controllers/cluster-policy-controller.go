@@ -26,6 +26,7 @@ import (
 	"github.com/openshift/library-go/pkg/operator/events"
 	"github.com/openshift/microshift/pkg/assets"
 	"github.com/openshift/microshift/pkg/config"
+	"github.com/openshift/microshift/pkg/servicemanager"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -43,14 +44,14 @@ type ClusterPolicyController struct {
 	run             func(context.Context) error
 	kubeconfig      string
 	adminKubeconfig string
-
-	configErr error
 }
 
-func NewClusterPolicyController(cfg *config.Config) *ClusterPolicyController {
+func (*ClusterPolicyController) PrepareRun(_ context.Context, cfg *config.Config) (servicemanager.Runner, error) {
 	s := &ClusterPolicyController{}
-	s.configErr = s.configure(cfg)
-	return s
+	if err := s.configure(cfg); err != nil {
+		return nil, fmt.Errorf("configuration failed: %w", err)
+	}
+	return s, nil
 }
 
 func (s *ClusterPolicyController) Name() string { return "cluster-policy-controller" }
@@ -108,9 +109,6 @@ func (s *ClusterPolicyController) configure(cfg *config.Config) error {
 
 func (s *ClusterPolicyController) Run(ctx context.Context, ready chan<- struct{}, stopped chan<- struct{}) error {
 	defer close(stopped)
-	if s.configErr != nil {
-		return fmt.Errorf("configuration failed: %w", s.configErr)
-	}
 
 	if err := applyClusterPolicyControllerRBAC(ctx, s.adminKubeconfig); err != nil {
 		return err

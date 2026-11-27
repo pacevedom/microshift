@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 
 	"github.com/openshift/microshift/pkg/config"
+	"github.com/openshift/microshift/pkg/servicemanager"
 	"github.com/openshift/microshift/pkg/util"
 
 	"k8s.io/client-go/dynamic"
@@ -43,12 +44,12 @@ type KubeStorageVersionMigrator struct {
 	healthPort string
 }
 
-func NewKubeStorageVersionMigrator(cfg *config.Config) *KubeStorageVersionMigrator {
-	s := &KubeStorageVersionMigrator{}
-	s.kubeconfig = filepath.Join(cfg.KubeConfigRootAdminPath(), "kubeconfig")
-	s.healthPort = "2112"
-	s.healthPath = "storage-migrator-healthz"
-	return s
+func (*KubeStorageVersionMigrator) PrepareRun(_ context.Context, cfg *config.Config) (servicemanager.Runner, error) {
+	return &KubeStorageVersionMigrator{
+		kubeconfig: filepath.Join(cfg.KubeConfigRootAdminPath(), "kubeconfig"),
+		healthPort: "2112",
+		healthPath: "storage-migrator-healthz",
+	}, nil
 }
 
 func (s *KubeStorageVersionMigrator) Name() string { return kubeStorageVersionMigrator }

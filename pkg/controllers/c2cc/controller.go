@@ -8,6 +8,7 @@ import (
 	"github.com/openshift/microshift/pkg/assets"
 	"github.com/openshift/microshift/pkg/config"
 	microshiftclient "github.com/openshift/microshift/pkg/generated/clientset/versioned/typed/microshift/v1alpha1"
+	"github.com/openshift/microshift/pkg/servicemanager"
 	"github.com/ovn-kubernetes/libovsdb/client"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/clientcmd"
@@ -35,12 +36,12 @@ type C2CCRouteManager struct {
 	healthcheck      *healthcheckCRManager
 }
 
-func NewC2CCRouteManager(cfg *config.Config) *C2CCRouteManager {
+func (c *C2CCRouteManager) PrepareRun(_ context.Context, cfg *config.Config) (servicemanager.Runner, error) {
 	return &C2CCRouteManager{
 		cfg:        cfg,
 		nodeName:   cfg.Node.HostnameOverride,
 		kubeconfig: cfg.KubeConfigPath(config.KubeAdmin),
-	}
+	}, nil
 }
 
 func (c *C2CCRouteManager) Name() string           { return "c2cc-route-manager" }

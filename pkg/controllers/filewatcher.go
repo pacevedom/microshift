@@ -19,7 +19,6 @@ import (
 
 type fileWatcherConfig struct {
 	serviceName        string
-	dependencies       []string
 	file               string
 	kubeconfig         string
 	enabled            bool
@@ -38,8 +37,7 @@ type fileWatcher struct {
 	cfg fileWatcherConfig
 }
 
-func (fw *fileWatcher) Name() string           { return fw.cfg.serviceName }
-func (fw *fileWatcher) Dependencies() []string { return fw.cfg.dependencies }
+func (fw *fileWatcher) Name() string { return fw.cfg.serviceName }
 
 func (fw *fileWatcher) Run(ctx context.Context, ready chan<- struct{}, stopped chan<- struct{}) error {
 	defer close(stopped)

@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/openshift/microshift/pkg/config"
+	"github.com/openshift/microshift/pkg/servicemanager"
 	"github.com/openshift/microshift/pkg/telemetry"
 	"github.com/openshift/microshift/pkg/util"
 	"github.com/openshift/microshift/pkg/version"
@@ -40,10 +41,8 @@ type TelemetryManager struct {
 	config *config.Config
 }
 
-func NewTelemetryManager(cfg *config.Config) *TelemetryManager {
-	return &TelemetryManager{
-		config: cfg,
-	}
+func (*TelemetryManager) PrepareRun(_ context.Context, cfg *config.Config) (servicemanager.Runner, error) {
+	return &TelemetryManager{config: cfg}, nil
 }
 
 func (t *TelemetryManager) Name() string { return "telemetry-manager" }

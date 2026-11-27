@@ -28,6 +28,7 @@ import (
 	embedded "github.com/openshift/microshift/assets"
 	"github.com/openshift/microshift/pkg/assets"
 	"github.com/openshift/microshift/pkg/config"
+	"github.com/openshift/microshift/pkg/servicemanager"
 	"github.com/openshift/microshift/pkg/util"
 	"github.com/openshift/microshift/pkg/util/cryptomaterial"
 
@@ -44,18 +45,8 @@ const (
 )
 
 type KubeControllerManager struct {
-	args    []string
-	applyFn func() error
-
-	// TODO: report configuration errors immediately
-	configureErr error
-}
-
-func NewKubeControllerManager(ctx context.Context, cfg *config.Config) *KubeControllerManager {
-	s := &KubeControllerManager{}
-	// TODO: manage and invoke the configure bits independently outside of this.
-	s.args, s.applyFn, s.configureErr = configure(ctx, cfg)
-	return s
+	args                []string
+	adminKubeconfigPath string
 }
 
 func (s *KubeControllerManager) Name() string           { return "kube-controller-manager" }
@@ -76,7 +67,7 @@ func kcmServiceAccountPrivateKeyFile() string {
 	return filepath.Join(config.DataDir, "/resources/kube-apiserver/secrets/service-account-key/service-account.key")
 }
 
-func configure(ctx context.Context, cfg *config.Config) (args []string, applyFn func() error, err error) {
+func (s *KubeControllerManager) PrepareRun(_ context.Context, cfg *config.Config) (servicemanager.Runner, error) {
 	kubeConfig := cfg.KubeConfigPath(config.KubeControllerManager)
 	clusterSigningKey, clusterSigningCert := kcmClusterSigningCertKeyAndFile()
 
@@ -109,35 +100,37 @@ func configure(ctx context.Context, cfg *config.Config) (args []string, applyFn 
 		overrides.ExtendedArguments["leader-elect"] = []string{"true"}
 	}
 
-	args, err = mergeAndConvertToArgs(overrides)
-	applyFn = func() error {
-		kubeconfigPath := cfg.KubeConfigPath(config.KubeAdmin)
-		if err := assets.ApplyNamespaces(ctx, []string{
-			"controllers/kube-controller-manager/namespace-openshift-kube-controller-manager.yaml",
-			"core/namespace-openshift-infra.yaml",
-		}, kubeconfigPath); err != nil {
-			return fmt.Errorf("failed to apply kube-controller-manager namespaces: %w", err)
-		}
-		if err := assets.ApplyClusterRoles(ctx, []string{
-			"controllers/kube-controller-manager/csr_approver_clusterrole.yaml",
-		}, kubeconfigPath); err != nil {
-			return fmt.Errorf("failed to apply kube-controller-manager cluster roles: %w", err)
-		}
-		if err := assets.ApplyClusterRoleBindings(ctx, []string{
-			"controllers/kube-controller-manager/csr_approver_clusterrolebinding.yaml",
-		}, kubeconfigPath); err != nil {
-			return fmt.Errorf("failed to apply kube-controller-manager cluster role bindings: %w", err)
-		}
-		return nil
+	args, err := mergeAndConvertToArgs(overrides)
+	if err != nil {
+		return nil, fmt.Errorf("configuration failed: %w", err)
 	}
-	return args, applyFn, err
+	return &KubeControllerManager{
+		args:                args,
+		adminKubeconfigPath: cfg.KubeConfigPath(config.KubeAdmin),
+	}, nil
+}
+
+func (s *KubeControllerManager) apply(ctx context.Context) error {
+	if err := assets.ApplyNamespaces(ctx, []string{
+		"controllers/kube-controller-manager/namespace-openshift-kube-controller-manager.yaml",
+		"core/namespace-openshift-infra.yaml",
+	}, s.adminKubeconfigPath); err != nil {
+		return fmt.Errorf("failed to apply kube-controller-manager namespaces: %w", err)
+	}
+	if err := assets.ApplyClusterRoles(ctx, []string{
+		"controllers/kube-controller-manager/csr_approver_clusterrole.yaml",
+	}, s.adminKubeconfigPath); err != nil {
+		return fmt.Errorf("failed to apply kube-controller-manager cluster roles: %w", err)
+	}
+	if err := assets.ApplyClusterRoleBindings(ctx, []string{
+		"controllers/kube-controller-manager/csr_approver_clusterrolebinding.yaml",
+	}, s.adminKubeconfigPath); err != nil {
+		return fmt.Errorf("failed to apply kube-controller-manager cluster role bindings: %w", err)
+	}
+	return nil
 }
 
 func (s *KubeControllerManager) Run(ctx context.Context, ready chan<- struct{}, stopped chan<- struct{}) error {
-	if s.configureErr != nil {
-		return fmt.Errorf("configuration failed: %w", s.configureErr)
-	}
-
 	defer close(stopped)
 	errorChannel := make(chan error, 1)
 
@@ -170,7 +163,7 @@ func (s *KubeControllerManager) Run(ctx context.Context, ready chan<- struct{}, 
 		errorChannel <- cmd.ExecuteContext(ctx)
 	}()
 
-	if err := s.applyFn(); err != nil {
+	if err := s.apply(ctx); err != nil {
 		return err
 	}
 

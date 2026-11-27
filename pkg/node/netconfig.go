@@ -26,6 +26,7 @@ import (
 
 	"github.com/openshift/microshift/pkg/config"
 	"github.com/openshift/microshift/pkg/config/ovn"
+	"github.com/openshift/microshift/pkg/servicemanager"
 )
 
 const (
@@ -40,18 +41,14 @@ type NetworkConfiguration struct {
 	skipInterfaceConfiguration bool
 }
 
-func NewNetworkConfiguration(cfg *config.Config) *NetworkConfiguration {
-	n := &NetworkConfiguration{}
-	n.configure(cfg)
-	return n
-}
-
 func (n *NetworkConfiguration) Name() string           { return componentNetworkConfiguration }
 func (n *NetworkConfiguration) Dependencies() []string { return []string{} }
 
-func (n *NetworkConfiguration) configure(cfg *config.Config) {
-	n.kasAdvertiseAddresses = cfg.ApiServer.AdvertiseAddresses
-	n.skipInterfaceConfiguration = cfg.ApiServer.SkipInterface
+func (n *NetworkConfiguration) PrepareRun(_ context.Context, cfg *config.Config) (servicemanager.Runner, error) {
+	return &NetworkConfiguration{
+		kasAdvertiseAddresses:      cfg.ApiServer.AdvertiseAddresses,
+		skipInterfaceConfiguration: cfg.ApiServer.SkipInterface,
+	}, nil
 }
 
 func (n *NetworkConfiguration) Run(ctx context.Context, ready chan<- struct{}, stopped chan<- struct{}) error {

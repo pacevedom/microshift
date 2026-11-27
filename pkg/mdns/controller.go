@@ -11,6 +11,7 @@ import (
 	"github.com/openshift/microshift/pkg/config"
 	"github.com/openshift/microshift/pkg/config/ovn"
 	"github.com/openshift/microshift/pkg/mdns/server"
+	"github.com/openshift/microshift/pkg/servicemanager"
 	"k8s.io/klog/v2"
 )
 
@@ -28,7 +29,7 @@ type MicroShiftmDNSController struct {
 	stopCh     chan struct{}
 }
 
-func NewMicroShiftmDNSController(cfg *config.Config) *MicroShiftmDNSController {
+func (c *MicroShiftmDNSController) PrepareRun(_ context.Context, cfg *config.Config) (servicemanager.Runner, error) {
 	return &MicroShiftmDNSController{
 		NodeIP:     cfg.Node.NodeIP,
 		NodeName:   cfg.Node.HostnameOverride,
@@ -36,7 +37,7 @@ func NewMicroShiftmDNSController(cfg *config.Config) *MicroShiftmDNSController {
 		isIpv4:     cfg.IsIPv4(),
 		isIpv6:     cfg.IsIPv6(),
 		hostCount:  make(map[string]int),
-	}
+	}, nil
 }
 
 func (c *MicroShiftmDNSController) Name() string { return "microshift-mdns-controller" }

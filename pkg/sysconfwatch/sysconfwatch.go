@@ -8,19 +8,24 @@ import (
 	"time"
 
 	"github.com/openshift/microshift/pkg/config"
+	"github.com/openshift/microshift/pkg/servicemanager"
 )
 
-type nonLinuxSysConfWatchController struct{}
+type SysConfWatchController struct{}
 
-func (n *nonLinuxSysConfWatchController) Name() string {
+func (n *SysConfWatchController) Name() string {
 	return "non-linux-sysconfwatch-controller"
 }
 
-func (n *nonLinuxSysConfWatchController) Dependencies() []string {
+func (n *SysConfWatchController) Dependencies() []string {
 	return []string{}
 }
 
-func (n *nonLinuxSysConfWatchController) Run(ctx context.Context, ready chan<- struct{}, stopped chan<- struct{}) error {
+func (n *SysConfWatchController) PrepareRun(_ context.Context, _ *config.Config) (servicemanager.Runner, error) {
+	return &SysConfWatchController{}, nil
+}
+
+func (n *SysConfWatchController) Run(ctx context.Context, ready chan<- struct{}, stopped chan<- struct{}) error {
 	defer close(stopped)
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
@@ -32,10 +37,4 @@ func (n *nonLinuxSysConfWatchController) Run(ctx context.Context, ready chan<- s
 			return ctx.Err()
 		}
 	}
-}
-
-// NewSysConfWatchController takes a config (which it ignores) in order to match the func signature of it's linux
-// variant. see sysconfwatch_linux.go
-func NewSysConfWatchController(_ *config.Config) *nonLinuxSysConfWatchController {
-	return &nonLinuxSysConfWatchController{}
 }

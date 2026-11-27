@@ -31,6 +31,7 @@ import (
 	embedded "github.com/openshift/microshift/assets"
 	"github.com/openshift/microshift/pkg/config"
 	"github.com/openshift/microshift/pkg/config/kubeletcredential"
+	"github.com/openshift/microshift/pkg/servicemanager"
 	"github.com/openshift/microshift/pkg/util"
 	"github.com/openshift/microshift/pkg/util/cryptomaterial"
 
@@ -47,38 +48,33 @@ import (
 const (
 	// Kubelet component name
 	componentKubelet = "kubelet"
+
+	kubeletConfigPath = config.DataDir + "/resources/kubelet/config/config.yaml"
 )
 
 type KubeletServer struct {
 	kubeletflags *kubeletoptions.KubeletFlags
 	kubeconfig   *kubeletconfig.KubeletConfiguration
-}
-
-func NewKubeletServer(cfg *config.Config) *KubeletServer {
-	s := &KubeletServer{}
-	s.configure(cfg)
-	return s
+	configYAML   []byte
 }
 
 func (s *KubeletServer) Name() string           { return componentKubelet }
 func (s *KubeletServer) Dependencies() []string { return []string{"kube-apiserver"} }
 
-func (s *KubeletServer) configure(cfg *config.Config) {
-	if err := s.writeConfig(cfg); err != nil {
-		klog.Fatalf("Failed to write kubelet config %v", err)
-	}
+func (s *KubeletServer) PrepareRun(ctx context.Context, cfg *config.Config) (servicemanager.Runner, error) {
 	osID, err := loadOSID()
 	if err != nil {
-		klog.Fatalf("Failed to read OS ID %v", err)
+		return nil, fmt.Errorf("failed to read OS ID: %w", err)
 	}
 
+	bootstrapKubeConfigExists := cfg.BootstrapKubeConfigExists()
 	nodeIP := cfg.Node.NodeIP
 	if len(cfg.Node.NodeIPV6) != 0 {
 		nodeIP = fmt.Sprintf("%s,%s", nodeIP, cfg.Node.NodeIPV6)
 	}
 	kubeletFlags := kubeletoptions.NewKubeletFlags()
 	kubeletFlags.BootstrapKubeconfig = cfg.KubeConfigPath(config.Kubelet)
-	if cfg.BootstrapKubeConfigExists() {
+	if bootstrapKubeConfigExists {
 		kubeletFlags.BootstrapKubeconfig = cfg.BootstrapKubeConfigPath()
 	}
 	kubeletFlags.KubeConfig = cfg.KubeConfigPath(config.Kubelet)
@@ -90,22 +86,28 @@ func (s *KubeletServer) configure(cfg *config.Config) {
 	kubeletFlags.NodeLabels["node-role.kubernetes.io/worker"] = ""
 	kubeletFlags.NodeLabels["node.openshift.io/os_id"] = osID
 	kubeletFlags.NodeLabels["node.kubernetes.io/instance-type"] = "rhde"
-	if cfg.MultiNode.Enabled && !cfg.BootstrapKubeConfigExists() {
+	if cfg.MultiNode.Enabled && !bootstrapKubeConfigExists {
 		kubeletFlags.NodeLabels["node.microshift.io/role"] = "primary"
 	}
 
 	if err := setImageCredentialProviderFlags(kubeletFlags, cfg); err != nil {
-		klog.Fatalf("Invalid kubelet image credential provider configuration: %v", err)
+		return nil, fmt.Errorf("invalid kubelet image credential provider configuration: %w", err)
 	}
 
-	kubeletConfig, err := loadConfigFile(filepath.Join(config.DataDir, "/resources/kubelet/config/config.yaml"))
-
+	configYAML, err := s.generateConfig(cfg)
 	if err != nil {
-		klog.Fatalf("Failed to load Kubelet Configuration %v", err)
+		return nil, fmt.Errorf("failed to generate kubelet configuration: %w", err)
+	}
+	kubeletConfig, err := decodeConfig(ctx, kubeletConfigPath, configYAML)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load kubelet config %q: %w", kubeletConfigPath, err)
 	}
 
-	s.kubeconfig = kubeletConfig
-	s.kubeletflags = kubeletFlags
+	return &KubeletServer{
+		kubeletflags: kubeletFlags,
+		kubeconfig:   kubeletConfig,
+		configYAML:   configYAML,
+	}, nil
 }
 
 // setImageCredentialProviderFlags validates the configured image credential
@@ -145,18 +147,12 @@ func setImageCredentialProviderFlags(kubeletFlags *kubeletoptions.KubeletFlags, 
 	return nil
 }
 
-func (s *KubeletServer) writeConfig(cfg *config.Config) error {
-	data, err := s.generateConfig(cfg)
-	if err != nil {
-		return err
+func (s *KubeletServer) writeConfig() error {
+	dir := filepath.Dir(kubeletConfigPath)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return fmt.Errorf("failed to create dir %q: %w", dir, err)
 	}
-
-	path := filepath.Join(config.DataDir, "resources", "kubelet", "config", "config.yaml")
-	if err := os.MkdirAll(filepath.Dir(path), os.FileMode(0700)); err != nil {
-		return fmt.Errorf("failed to create dir %q: %w", path, err)
-	}
-
-	return os.WriteFile(path, data, 0400)
+	return os.WriteFile(kubeletConfigPath, s.configYAML, 0400)
 }
 
 func (s *KubeletServer) generateConfig(cfg *config.Config) ([]byte, error) {
@@ -215,6 +211,10 @@ func (s *KubeletServer) generateConfig(cfg *config.Config) ([]byte, error) {
 func (s *KubeletServer) Run(ctx context.Context, ready chan<- struct{}, stopped chan<- struct{}) error {
 	defer close(stopped)
 
+	if err := s.writeConfig(); err != nil {
+		return fmt.Errorf("failed to write kubelet configuration: %w", err)
+	}
+
 	// construct a KubeletServer from kubeletFlags and kubeletConfig
 	kubeletServer := &kubeletoptions.KubeletServer{
 		KubeletFlags:         *s.kubeletflags,
@@ -264,22 +264,26 @@ func (s *KubeletServer) Run(ctx context.Context, ready chan<- struct{}, stopped 
 	}
 }
 
-func loadConfigFile(name string) (*kubeletconfig.KubeletConfiguration, error) {
-	const errFmt = "failed to load Kubelet config file %s, error %v"
-	// compute absolute path based on current working dir
+// kubeletConfigFS serves the rendered config to the upstream file loader without
+// writing it to disk. The loader still resolves relative paths using the final
+// location of the file and applies the upstream strict/lenient decoding rules.
+type kubeletConfigFS struct {
+	utilfs.DefaultFs
+	data []byte
+}
+
+func (fs *kubeletConfigFS) ReadFile(_ string) ([]byte, error) { return fs.data, nil }
+
+func decodeConfig(ctx context.Context, name string, data []byte) (*kubeletconfig.KubeletConfiguration, error) {
 	kubeletConfigFile, err := filepath.Abs(name)
 	if err != nil {
-		return nil, fmt.Errorf(errFmt, name, err)
+		return nil, err
 	}
-	loader, err := configfiles.NewFsLoader(&utilfs.DefaultFs{}, kubeletConfigFile)
+	loader, err := configfiles.NewFsLoader(&kubeletConfigFS{data: data}, kubeletConfigFile)
 	if err != nil {
-		return nil, fmt.Errorf(errFmt, name, err)
+		return nil, err
 	}
-	kc, err := loader.Load(context.TODO())
-	if err != nil {
-		return nil, fmt.Errorf(errFmt, name, err)
-	}
-	return kc, err
+	return loader.Load(ctx)
 }
 
 func loadOSID() (string, error) {

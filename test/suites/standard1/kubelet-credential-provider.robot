@@ -120,14 +120,14 @@ World Writable Bin Directory Prevents Start
     ...    AND    Restart MicroShift
 
 Missing Provider Binary Prevents Start
-    [Documentation]    MicroShift fails to start when a provider names a binary absent from the bin directory.
-    ...    Validation fails before kubelet is configured, so the "configured" line must not appear.
+    [Documentation]    A missing provider binary fails preparation before any managed service starts.
     [Setup]    Run Keywords    Upload String To File    ${CP_BAD_PROVIDER_CONFIG}    ${CP_CONFIG_FILE}
     ...    AND    Apply Invalid Credential Provider Config    ${CP_VALID}
     Pattern Should Appear In Log Output
     ...    ${CURSOR}
     ...    imageCredentialProviderBinDir.*provider .+no-such-provider.+ .*has no executable at .*/no-such-provider
     Pattern Should Not Appear In Log Output    ${CURSOR}    ${CP_CONFIGURED_LOG}
+    Pattern Should Not Appear In Log Output    ${CURSOR}    SERVICE STARTING.*service="kube-apiserver"
     [Teardown]    Run Keywords    Upload String To File    ${CP_PROVIDER_CONFIG}    ${CP_CONFIG_FILE}
     ...    AND    Remove Credential Provider Config
     ...    AND    Restart MicroShift

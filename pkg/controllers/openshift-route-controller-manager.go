@@ -34,6 +34,7 @@ import (
 
 	"github.com/openshift/microshift/pkg/assets"
 	"github.com/openshift/microshift/pkg/config"
+	"github.com/openshift/microshift/pkg/servicemanager"
 	"github.com/openshift/microshift/pkg/util"
 	"github.com/openshift/microshift/pkg/util/cryptomaterial"
 )
@@ -42,8 +43,6 @@ type OCPRouteControllerManager struct {
 	run           func(context.Context) error
 	kubeconfig    string
 	kubeadmconfig string
-
-	configErr error
 }
 
 const (
@@ -51,10 +50,12 @@ const (
 	componentRCM = "route-controller-manager"
 )
 
-func NewRouteControllerManager(cfg *config.Config) *OCPRouteControllerManager {
+func (*OCPRouteControllerManager) PrepareRun(_ context.Context, cfg *config.Config) (servicemanager.Runner, error) {
 	s := &OCPRouteControllerManager{}
-	s.configErr = s.configure(cfg)
-	return s
+	if err := s.configure(cfg); err != nil {
+		return nil, fmt.Errorf("configuration failed: %w", err)
+	}
+	return s, nil
 }
 
 func (s *OCPRouteControllerManager) Name() string { return componentRCM }
@@ -124,9 +125,6 @@ func (s *OCPRouteControllerManager) configure(cfg *config.Config) error {
 
 func (s *OCPRouteControllerManager) Run(ctx context.Context, ready chan<- struct{}, stopped chan<- struct{}) error {
 	defer close(stopped)
-	if s.configErr != nil {
-		return fmt.Errorf("configuration failed: %w", s.configErr)
-	}
 
 	if err := assets.ApplyNamespaces(ctx, []string{
 		"controllers/route-controller-manager/route-controller-manager-ns.yaml",

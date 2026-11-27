@@ -1,18 +1,25 @@
 package controllers
 
 import (
+	"context"
+
 	"github.com/fsnotify/fsnotify"
 	"github.com/openshift/microshift/pkg/config"
+	"github.com/openshift/microshift/pkg/servicemanager"
 )
 
 type DNSConfigurationWatcherManager struct {
 	fileWatcher
 }
 
-func NewDNSConfigurationWatcherManager(cfg *config.Config) *DNSConfigurationWatcherManager {
+func (*DNSConfigurationWatcherManager) Name() string { return "dns-configuration-watcher-manager" }
+func (*DNSConfigurationWatcherManager) Dependencies() []string {
+	return []string{"infrastructure-services-manager"}
+}
+
+func (s *DNSConfigurationWatcherManager) PrepareRun(_ context.Context, cfg *config.Config) (servicemanager.Runner, error) {
 	return &DNSConfigurationWatcherManager{fileWatcher{cfg: fileWatcherConfig{
-		serviceName:        "dns-configuration-watcher-manager",
-		dependencies:       []string{"infrastructure-services-manager"},
+		serviceName:        s.Name(),
 		file:               cfg.DNS.ConfigFile,
 		kubeconfig:         cfg.KubeConfigPath(config.KubeAdmin),
 		enabled:            cfg.DNS.ConfigFile != "",
@@ -29,5 +36,5 @@ func NewDNSConfigurationWatcherManager(cfg *config.Config) *DNSConfigurationWatc
 		reAddOnCreate:    true,
 		mergeAnnotations: true,
 		deleteOnDisable:  false,
-	}}}
+	}}}, nil
 }

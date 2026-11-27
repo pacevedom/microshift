@@ -96,7 +96,9 @@ The `ServiceManager` starts embedded services in dependency order. Each service 
 
 - `Name()` — service identifier
 - `Dependencies()` — list of services that must start first
-- `Run()` — the goroutine that runs the service
+- `PrepareRun(ctx, cfg)` — builds a fresh `Runner` from the validated configuration without modifying a live run
+
+At boot, the manager prepares every runner from the same configuration before starting any of them. A preparation error aborts startup. Each runner's `Run()` performs launch-time side effects and owns teardown. Preparing a new runner does not by itself make the service safe to restart in-process.
 
 Services start concurrently, respecting the dependency graph. The core services are:
 

@@ -8,6 +8,7 @@ import (
 
 	"github.com/go-kit/kit/log"
 	"github.com/openshift/microshift/pkg/config"
+	"github.com/openshift/microshift/pkg/servicemanager"
 	"github.com/openshift/microshift/pkg/util"
 	"github.com/squat/generic-device-plugin/deviceplugin"
 	"k8s.io/klog/v2"
@@ -16,33 +17,24 @@ import (
 )
 
 type GenericDevicePlugin struct {
-	configuration config.GenericDevicePlugin
-}
-
-func NewGenericDevicePlugin(cfg *config.Config) *GenericDevicePlugin {
-	return &GenericDevicePlugin{configuration: cfg.GenericDevicePlugin}
+	disabled    bool
+	deviceSpecs []deviceplugin.DeviceSpec
 }
 
 func (gdp *GenericDevicePlugin) Name() string           { return "generic-device-plugin" }
 func (gdp *GenericDevicePlugin) Dependencies() []string { return []string{"kubelet"} }
 
-func (gdp *GenericDevicePlugin) Run(ctx context.Context, ready chan<- struct{}, stopped chan<- struct{}) error {
-	if gdp.configuration.Status == "Disabled" {
-		klog.Infof("Generic Device Plugin is Disabled")
-		close(ready)
-		close(stopped)
-		return nil
+func (gdp *GenericDevicePlugin) PrepareRun(_ context.Context, cfg *config.Config) (servicemanager.Runner, error) {
+	if cfg.GenericDevicePlugin.Status == "Disabled" {
+		return &GenericDevicePlugin{disabled: true}, nil
 	}
-	klog.Infof("Generic Device Plugin is Enabled")
-
-	defer close(stopped)
 
 	// From https://github.com/squat/generic-device-plugin/blob/main/main.go
-	deviceSpecs := gdp.configuration.GetGDPDevices()
+	deviceSpecs := cfg.GenericDevicePlugin.GetGDPDevices()
 	for i := range deviceSpecs {
 		deviceSpecs[i].Default()
 		trim := strings.TrimSpace(deviceSpecs[i].Name)
-		deviceSpecs[i].Name = path.Join(gdp.configuration.Domain, trim)
+		deviceSpecs[i].Name = path.Join(cfg.GenericDevicePlugin.Domain, trim)
 		for j := range deviceSpecs[i].Groups {
 			for k := range deviceSpecs[i].Groups[j].Paths {
 				deviceSpecs[i].Groups[j].Paths[k].Path = strings.TrimSpace(deviceSpecs[i].Groups[j].Paths[k].Path)
@@ -51,11 +43,24 @@ func (gdp *GenericDevicePlugin) Run(ctx context.Context, ready chan<- struct{}, 
 		}
 	}
 	if len(deviceSpecs) == 0 {
-		return fmt.Errorf("at least one device must be specified")
+		return nil, fmt.Errorf("at least one device must be specified")
 	}
+	return &GenericDevicePlugin{deviceSpecs: deviceSpecs}, nil
+}
+
+func (gdp *GenericDevicePlugin) Run(ctx context.Context, ready chan<- struct{}, stopped chan<- struct{}) error {
+	defer close(stopped)
+
+	if gdp.disabled {
+		klog.Infof("Generic Device Plugin is Disabled")
+		close(ready)
+		return nil
+	}
+	klog.Infof("Generic Device Plugin is Enabled")
 
 	aeg := &util.AllErrGroup{}
-	for i, deviceSpec := range deviceSpecs {
+	for i := range gdp.deviceSpecs {
+		deviceSpec := &gdp.deviceSpecs[i]
 		enableUSBDiscovery := false
 		for _, g := range deviceSpec.Groups {
 			if len(g.USBSpecs) > 0 {
@@ -63,7 +68,7 @@ func (gdp *GenericDevicePlugin) Run(ctx context.Context, ready chan<- struct{}, 
 				break
 			}
 		}
-		gp := deviceplugin.NewGenericPlugin(&deviceSpec,
+		gp := deviceplugin.NewGenericPlugin(deviceSpec,
 			dp.DevicePluginPath,
 			log.NewJSONLogger(&logPassthrough{}),
 			nil,
@@ -71,7 +76,7 @@ func (gdp *GenericDevicePlugin) Run(ctx context.Context, ready chan<- struct{}, 
 
 		aeg.Go(func() error {
 			if err := gp.Run(ctx); err != nil {
-				klog.Errorf("Generic Plugin for %s failed: %v", deviceSpecs[i].Name, err)
+				klog.Errorf("Generic Plugin for %s failed: %v", deviceSpec.Name, err)
 				return err
 			}
 			return nil

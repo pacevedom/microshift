@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/openshift/microshift/pkg/config"
 	"github.com/openshift/microshift/pkg/servicemanager/startuprecorder"
 	"github.com/openshift/microshift/pkg/util/sigchannel"
 	"k8s.io/klog/v2"
@@ -20,9 +21,6 @@ type serviceRun struct {
 }
 
 type ServiceManager struct {
-	name string
-	deps []string
-
 	services   []Service
 	serviceMap map[string]Service
 	startRec   *startuprecorder.StartupRecorder
@@ -36,9 +34,6 @@ type ServiceManager struct {
 
 func NewServiceManager(startRec *startuprecorder.StartupRecorder) *ServiceManager {
 	return &ServiceManager{
-		name: "service-manager",
-		deps: []string{},
-
 		services:   []Service{},
 		serviceMap: make(map[string]Service),
 		startRec:   startRec,
@@ -46,8 +41,7 @@ func NewServiceManager(startRec *startuprecorder.StartupRecorder) *ServiceManage
 	}
 }
 
-func (s *ServiceManager) Name() string           { return s.name }
-func (s *ServiceManager) Dependencies() []string { return s.deps }
+func (*ServiceManager) Name() string { return "service-manager" }
 
 func (s *ServiceManager) ErrChan() <-chan error { return s.errChan }
 
@@ -191,12 +185,12 @@ func (m *ServiceManager) stopServices(ctx context.Context, names []string) error
 	return nil
 }
 
-func (m *ServiceManager) Run(ctx context.Context, ready chan<- struct{}, stopped chan<- struct{}) error {
+func (m *ServiceManager) Run(ctx context.Context, cfg *config.Config, ready chan<- struct{}, stopped chan<- struct{}) error {
 	defer close(stopped)
 
 	m.startRec.ServiceCount = len(m.services)
 	runs := make(map[string]serviceRun, len(m.services))
-	if err := m.startServices(ctx, runs); err != nil {
+	if err := m.startServices(ctx, cfg, runs); err != nil {
 		waitForStops(runs)
 		return err
 	}
@@ -215,9 +209,23 @@ func (m *ServiceManager) Run(ctx context.Context, ready chan<- struct{}, stopped
 	return ctx.Err()
 }
 
-func (m *ServiceManager) startServices(ctx context.Context, runs map[string]serviceRun) error {
+func (m *ServiceManager) startServices(ctx context.Context, cfg *config.Config, runs map[string]serviceRun) error {
+	// Prepare all runners before starting any of them so a bad configuration
+	// cannot leave the process partly started.
+	prepared := make([]Runner, len(m.services))
+	for i, service := range m.services {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		runner, err := service.PrepareRun(ctx, cfg)
+		if err != nil {
+			return fmt.Errorf("prepare service %q: %w", service.Name(), err)
+		}
+		prepared[i] = runner
+	}
+
 	// AddService registers services in dependency order.
-	for _, service := range m.services {
+	for i, service := range m.services {
 		for _, dependency := range service.Dependencies() {
 			if err := waitForReady(ctx, runs[dependency].ready); err != nil {
 				return err
@@ -226,7 +234,7 @@ func (m *ServiceManager) startServices(ctx context.Context, runs map[string]serv
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		runs[service.Name()] = m.asyncRun(ctx, service)
+		runs[service.Name()] = m.asyncRun(ctx, service, prepared[i])
 	}
 
 	for _, run := range runs {
@@ -251,7 +259,7 @@ func waitForStops(runs map[string]serviceRun) {
 	}
 }
 
-func (m *ServiceManager) asyncRun(ctx context.Context, service Service) serviceRun {
+func (m *ServiceManager) asyncRun(ctx context.Context, service Service, runner Runner) serviceRun {
 	ctx, cancel := context.WithCancel(ctx)
 	ready, stopped := make(chan struct{}), make(chan struct{})
 
@@ -286,7 +294,7 @@ func (m *ServiceManager) asyncRun(ctx context.Context, service Service) serviceR
 				klog.InfoS("SERVICE STOPPED", "service", service.Name(), "since-start", time.Since(svcStart))
 			}()
 
-			if err := service.Run(ctx, ready, stopped); err != nil && !errors.Is(err, context.Canceled) {
+			if err := runner.Run(ctx, ready, stopped); err != nil && !errors.Is(err, context.Canceled) {
 				klog.ErrorS(err, "SERVICE FAILED - stopping MicroShift", "service", service.Name(), "since-start", time.Since(svcStart))
 				m.errChan <- fmt.Errorf("service %q failed: %w", service.Name(), err)
 			} else {
