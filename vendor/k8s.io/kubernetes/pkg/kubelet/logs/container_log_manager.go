@@ -36,6 +36,7 @@ import (
 	internalapi "k8s.io/cri-api/pkg/apis"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 	"k8s.io/utils/clock"
 )
 
@@ -140,20 +141,35 @@ func NewContainerLogManager(runtimeService internalapi.RuntimeService, osInterfa
 	}, nil
 }
 
+// Close releases the queue, including when startup failed before Start.
+func (c *containerLogManager) Close() {
+	c.queue.ShutDown()
+}
+
 // Start the container log manager.
 func (c *containerLogManager) Start(ctx context.Context) {
 	logger := klog.FromContext(ctx)
 	logger.Info("Initializing container log rotate workers", "workers", c.maxWorkers, "monitorPeriod", c.monitoringPeriod)
+	stop := wait.NeverStop
+	if runlifecycle.IsRunManaged(ctx) {
+		stop = ctx.Done()
+		runlifecycle.GoForRun(ctx, func() {
+			<-ctx.Done()
+			c.queue.ShutDown()
+		})
+	}
 	for i := 0; i < c.maxWorkers; i++ {
 		worker := i + 1
-		go c.processQueueItems(ctx, worker)
+		runlifecycle.GoForRun(ctx, func() { c.processQueueItems(ctx, worker) })
 	}
 	// Start a goroutine periodically does container log rotation.
-	go wait.Forever(func() {
-		if err := c.rotateLogs(ctx); err != nil {
-			logger.Error(err, "Failed to rotate container logs")
-		}
-	}, c.monitoringPeriod.Duration)
+	runlifecycle.GoForRun(ctx, func() {
+		wait.Until(func() {
+			if err := c.rotateLogs(ctx); err != nil {
+				logger.Error(err, "Failed to rotate container logs")
+			}
+		}, c.monitoringPeriod.Duration, stop)
+	})
 }
 
 // Clean removes all logs of specified container (including rotated one).

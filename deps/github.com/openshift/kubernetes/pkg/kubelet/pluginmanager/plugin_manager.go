@@ -29,6 +29,7 @@ import (
 	"k8s.io/kubernetes/pkg/kubelet/pluginmanager/operationexecutor"
 	"k8s.io/kubernetes/pkg/kubelet/pluginmanager/pluginwatcher"
 	"k8s.io/kubernetes/pkg/kubelet/pluginmanager/reconciler"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 )
 
 // PluginManager runs a set of asynchronous loops that figure out which plugins
@@ -57,12 +58,9 @@ func NewPluginManager(
 	recorder record.EventRecorder) PluginManager {
 	asw := cache.NewActualStateOfWorld()
 	dsw := cache.NewDesiredStateOfWorld()
+	executor, waitForOperations := operationexecutor.NewOperationExecutorWithWait(operationexecutor.NewOperationGenerator(recorder))
 	reconciler := reconciler.NewReconciler(
-		operationexecutor.NewOperationExecutor(
-			operationexecutor.NewOperationGenerator(
-				recorder,
-			),
-		),
+		executor,
 		loopSleepDuration,
 		dsw,
 		asw,
@@ -74,6 +72,7 @@ func NewPluginManager(
 			dsw,
 		),
 		reconciler:          reconciler,
+		waitForOperations:   waitForOperations,
 		desiredStateOfWorld: dsw,
 		actualStateOfWorld:  asw,
 	}
@@ -82,6 +81,8 @@ func NewPluginManager(
 
 // pluginManager implements the PluginManager interface
 type pluginManager struct {
+	waitForOperations func()
+
 	// desiredStateOfWorldPopulator (the plugin watcher) runs an asynchronous
 	// periodic loop to populate the desiredStateOfWorld.
 	desiredStateOfWorldPopulator *pluginwatcher.Watcher
@@ -119,9 +120,14 @@ func (pm *pluginManager) Run(ctx context.Context, sourcesReady config.SourcesRea
 	logger.V(2).Info("The desired_state_of_world populator (plugin watcher) starts")
 
 	logger.Info("Starting Kubelet Plugin Manager")
-	go pm.reconciler.Run(ctx)
+	runlifecycle.GoForRun(ctx, func() {
+		if runlifecycle.IsRunManaged(ctx) {
+			defer pm.waitForOperations()
+		}
+		pm.reconciler.Run(ctx)
+	})
 
-	metrics.Register(pm.actualStateOfWorld, pm.desiredStateOfWorld)
+	metrics.RegisterWithContext(ctx, pm.actualStateOfWorld, pm.desiredStateOfWorld)
 	<-stopCh
 	logger.Info("Shutting down Kubelet Plugin Manager")
 }

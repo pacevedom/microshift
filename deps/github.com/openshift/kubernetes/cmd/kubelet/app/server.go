@@ -32,6 +32,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coreos/go-systemd/v22/daemon"
@@ -117,6 +118,7 @@ import (
 	"k8s.io/kubernetes/pkg/kubelet/stats/pidlimit"
 	kubelettypes "k8s.io/kubernetes/pkg/kubelet/types"
 	kubeletutil "k8s.io/kubernetes/pkg/kubelet/util"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 	"k8s.io/kubernetes/pkg/kubelet/watchdog"
 	utilfs "k8s.io/kubernetes/pkg/util/filesystem"
 	"k8s.io/kubernetes/pkg/util/flock"
@@ -513,9 +515,18 @@ func UnsecuredDependencies(ctx context.Context, s *options.KubeletServer, featur
 	if err != nil {
 		return nil, err
 	}
-	tp, err := newTracerProvider(s)
+	tp, err := newTracerProvider(ctx, s)
 	if err != nil {
 		return nil, err
+	}
+	if shutdown, ok := tp.(tracing.TracerProvider); ok {
+		runlifecycle.CleanupAfterRun(ctx, func() {
+			shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			if err := shutdown.Shutdown(shutdownCtx); err != nil {
+				klog.FromContext(ctx).Error(err, "Failed to shut down tracer provider")
+			}
+		})
 	}
 	return &kubelet.Dependencies{
 		Auth:                nil, // default does not enforce auth[nz]
@@ -553,6 +564,24 @@ func Run(ctx context.Context, s *options.KubeletServer, kubeDeps *kubelet.Depend
 		return fmt.Errorf("failed to run Kubelet: %w", err)
 	}
 	return nil
+}
+
+// RunManaged runs an embedded kubelet and joins its run-scoped workers before returning.
+// Pass nil dependencies to construct fresh dependencies owned by this invocation.
+func RunManaged(ctx context.Context, s *options.KubeletServer, kubeDeps *kubelet.Dependencies, featureGate featuregate.FeatureGate) (err error) {
+	ctx, stop := runlifecycle.WithRunLifecycle(ctx)
+	defer func() {
+		if workerErr := stop(); workerErr != nil && (err == nil || errors.Is(err, context.Canceled)) {
+			err = workerErr
+		}
+	}()
+	if kubeDeps == nil {
+		kubeDeps, err = UnsecuredDependencies(ctx, s, featureGate)
+		if err != nil {
+			return fmt.Errorf("failed to initialize kubelet dependencies: %w", err)
+		}
+	}
+	return Run(ctx, s, kubeDeps, featureGate)
 }
 
 // convertToVersionedKubeletConfig converts the internal KubeletConfiguration to the
@@ -607,6 +636,7 @@ func initConfigz(ctx context.Context, kc *kubeletconfiginternal.KubeletConfigura
 		logger.Error(err, "Failed to register configz")
 		return err
 	}
+	runlifecycle.CleanupAfterRun(ctx, func() { configz.Delete("kubeletconfig") })
 	if err := setConfigz(cz, kc); err != nil {
 		logger.Error(err, "Failed to register config")
 		return err
@@ -621,6 +651,7 @@ func makeEventRecorder(ctx context.Context, kubeDeps *kubelet.Dependencies, node
 	}
 	logger := klog.FromContext(ctx)
 	eventBroadcaster := record.NewBroadcaster(record.WithContext(ctx))
+	runlifecycle.CleanupAfterRun(ctx, eventBroadcaster.Shutdown)
 	kubeDeps.Recorder = eventBroadcaster.NewRecorder(legacyscheme.Scheme, v1.EventSource{Component: server.ComponentKubelet, Host: string(nodeName)})
 	eventBroadcaster.StartStructuredLogging(3)
 	if kubeDeps.EventClient != nil {
@@ -698,7 +729,13 @@ func run(ctx context.Context, s *options.KubeletServer, kubeDeps *kubelet.Depend
 	done := make(chan struct{})
 	if s.LockFilePath != "" {
 		logger.Info("Acquiring file lock", "path", s.LockFilePath)
-		if err := flock.Acquire(s.LockFilePath); err != nil {
+		if runlifecycle.IsRunManaged(ctx) {
+			release, err := acquireRunLock(s.LockFilePath)
+			if err != nil {
+				return fmt.Errorf("unable to acquire file lock on %q: %w", s.LockFilePath, err)
+			}
+			runlifecycle.CleanupAfterRun(ctx, release)
+		} else if err := flock.Acquire(s.LockFilePath); err != nil {
 			return fmt.Errorf("unable to acquire file lock on %q: %w", s.LockFilePath, err)
 		}
 		if s.ExitOnLockContention {
@@ -787,15 +824,33 @@ func run(ctx context.Context, s *options.KubeletServer, kubeDeps *kubelet.Depend
 	}
 
 	if kubeDeps.Auth == nil {
-		auth, runAuthenticatorCAReload, err := BuildAuth(nodeName, kubeDeps.KubeClient, s.KubeletConfiguration)
+		auth, runAuthenticatorCAReload, err := buildAuth(nodeName, kubeDeps.KubeClient, s.KubeletConfiguration)
 		if err != nil {
 			return err
 		}
 		kubeDeps.Auth = auth
-		runAuthenticatorCAReload(ctx.Done())
+		runlifecycle.GoForRun(ctx, func() { runAuthenticatorCAReload(ctx) })
 	}
 
-	if err := kubelet.PreInitRuntimeService(ctx, &s.KubeletConfiguration, kubeDeps); err != nil {
+	err = kubelet.PreInitRuntimeService(ctx, &s.KubeletConfiguration, kubeDeps)
+	if runlifecycle.IsRunManaged(ctx) {
+		// PreInitRuntimeService supplies new services, even when dependencies were passed in.
+		// The runtime service can have been constructed before the image service fails.
+		closeService := func(name string, service interface{ Close(context.Context) error }) {
+			runlifecycle.CleanupAfterRun(ctx, func() {
+				if err := service.Close(context.WithoutCancel(ctx)); err != nil {
+					logger.Error(err, "Failed to close CRI service", "service", name)
+				}
+			})
+		}
+		if kubeDeps.RemoteRuntimeService != nil {
+			closeService("runtime", kubeDeps.RemoteRuntimeService)
+		}
+		if err == nil && kubeDeps.RemoteImageService != nil {
+			closeService("image", kubeDeps.RemoteImageService)
+		}
+	}
+	if err != nil {
 		return err
 	}
 
@@ -819,6 +874,9 @@ func run(ctx context.Context, s *options.KubeletServer, kubeDeps *kubelet.Depend
 	err = initConfigz(ctx, &s.KubeletConfiguration)
 	if err != nil {
 		logger.Error(err, "Failed to register kubelet configuration with configz")
+		if runlifecycle.IsRunManaged(ctx) {
+			return err
+		}
 	}
 
 	var cgroupRoots []string
@@ -850,7 +908,7 @@ func run(ctx context.Context, s *options.KubeletServer, kubeDeps *kubelet.Depend
 	if kubeDeps.CAdvisorInterface == nil {
 		imageFsInfoProvider := cadvisor.NewImageFsInfoProvider(s.ContainerRuntimeEndpoint)
 		disableContainerDiscovery := utilfeature.DefaultFeatureGate.Enabled(features.PodAndContainerStatsFromCRI) && !kubeDeps.PodSandboxStatsUnimplemented
-		kubeDeps.CAdvisorInterface, err = cadvisor.New(klog.FromContext(ctx), imageFsInfoProvider, s.RootDirectory, cgroupRoots, cadvisor.UsingLegacyCadvisorStats(s.ContainerRuntimeEndpoint), s.LocalStorageCapacityIsolation, disableContainerDiscovery)
+		kubeDeps.CAdvisorInterface, err = cadvisor.NewForRun(ctx, imageFsInfoProvider, s.RootDirectory, cgroupRoots, cadvisor.UsingLegacyCadvisorStats(s.ContainerRuntimeEndpoint), s.LocalStorageCapacityIsolation, disableContainerDiscovery)
 		if err != nil {
 			return err
 		}
@@ -996,16 +1054,20 @@ func run(ctx context.Context, s *options.KubeletServer, kubeDeps *kubelet.Depend
 	if s.HealthzPort > 0 {
 		mux := http.NewServeMux()
 		healthz.InstallHandler(mux)
-		go wait.UntilWithContext(ctx, func(ctx context.Context) {
-			err := http.ListenAndServe(net.JoinHostPort(s.HealthzBindAddress, strconv.Itoa(int(s.HealthzPort))), mux)
-			if err != nil {
-				logger.Error(err, "Failed to start healthz server")
-			}
-		}, 5*time.Second)
+		addr := net.JoinHostPort(s.HealthzBindAddress, strconv.Itoa(int(s.HealthzPort)))
+		if runlifecycle.IsRunManaged(ctx) {
+			runlifecycle.GoForRun(ctx, func() { server.ListenAndServeHealthzForRun(ctx, addr, mux) })
+		} else {
+			go wait.UntilWithContext(ctx, func(ctx context.Context) {
+				if err := http.ListenAndServe(addr, mux); err != nil {
+					logger.Error(err, "Failed to start healthz server")
+				}
+			}, 5*time.Second)
+		}
 	}
 
 	// If systemd is used, notify it that we have started
-	go daemon.SdNotify(false, "READY=1")
+	runlifecycle.GoForRun(ctx, func() { daemon.SdNotify(false, "READY=1") })
 
 	select {
 	case <-done:
@@ -1050,12 +1112,18 @@ func buildKubeletClientConfig(ctx context.Context, s *options.KubeletServer, tp 
 
 		kubeClientConfigOverrides(s, clientConfig)
 
-		clientCertificateManager, err := buildClientCertificateManager(certConfig, clientConfig, s.CertDirectory, nodeName)
+		clientCertificateManager, err := buildClientCertificateManager(ctx, certConfig, clientConfig, s.CertDirectory, nodeName)
 		if err != nil {
 			return nil, nil, err
 		}
 
-		legacyregistry.RawMustRegister(metrics.NewGaugeFunc(
+		runlifecycle.CleanupAfterRun(ctx, func() {
+			clientCertificateManager.Stop()
+			if waiter, ok := clientCertificateManager.(interface{ Wait() }); ok {
+				waiter.Wait()
+			}
+		})
+		clientTTL := metrics.NewGaugeFunc(
 			&metrics.GaugeOpts{
 				Subsystem: kubeletmetrics.KubeletSubsystem,
 				Name:      "certificate_manager_client_ttl_seconds",
@@ -1070,7 +1138,18 @@ func buildKubeletClientConfig(ctx context.Context, s *options.KubeletServer, tp 
 				}
 				return math.Inf(1)
 			},
-		))
+		)
+		if runlifecycle.IsRunManaged(ctx) {
+			cleanup, err := legacyregistry.RawRegisterForRun(clientTTL)
+			if err != nil {
+				return nil, nil, fmt.Errorf("register kubelet client certificate TTL metric: %w", err)
+			}
+			if cleanup != nil {
+				runlifecycle.CleanupAfterRun(ctx, cleanup)
+			}
+		} else {
+			legacyregistry.RawMustRegister(clientTTL)
+		}
 
 		// the rotating transport will use the cert from the cert manager instead of these files
 		transportConfig := restclient.AnonymousClientConfig(clientConfig)
@@ -1078,10 +1157,16 @@ func buildKubeletClientConfig(ctx context.Context, s *options.KubeletServer, tp 
 		// we set exitAfter to five minutes because we use this client configuration to request new certs - if we are unable
 		// to request new certs, we will be unable to continue normal operation. Exiting the process allows a wrapper
 		// or the bootstrapping credentials to potentially lay down new initial config.
-		closeAllConns, err := kubeletcertificate.UpdateTransport(logger, wait.NeverStop, transportConfig, clientCertificateManager, 5*time.Minute)
+		stopCh, exitAfter := wait.NeverStop, 5*time.Minute
+		if runlifecycle.IsRunManaged(ctx) {
+			// An embedded kubelet must not exit the process on certificate expiry.
+			stopCh, exitAfter = ctx.Done(), 0
+		}
+		closeAllConns, err := kubeletcertificate.UpdateTransport(logger, stopCh, transportConfig, clientCertificateManager, exitAfter)
 		if err != nil {
 			return nil, nil, err
 		}
+		runlifecycle.CleanupAfterRun(ctx, closeAllConns)
 		var onHeartbeatFailure func()
 		// Kubelet needs to be able to recover from stale http connections.
 		// HTTP2 has a mechanism to detect broken connections by sending periodical pings.
@@ -1123,17 +1208,23 @@ func buildKubeletClientConfig(ctx context.Context, s *options.KubeletServer, tp 
 	// once the Kubelet heartbeat fails. However, since there are many edge cases that we can't
 	// control, users can still opt-in to the previous behavior for closing the connections by
 	// setting the environment variable DISABLE_HTTP2.
-	var onHeartbeatFailure func()
-	if s := os.Getenv("DISABLE_HTTP2"); len(s) > 0 {
-		logger.Info("HTTP2 has been explicitly disabled, updating Kubelet client Dialer to forcefully close active connections on heartbeat failures")
-		onHeartbeatFailure, err = updateDialer(clientConfig)
+	disableHTTP2 := os.Getenv("DISABLE_HTTP2") != ""
+	var closeAllConns func()
+	if disableHTTP2 || runlifecycle.IsRunManaged(ctx) {
+		// The managed kubelet uses its own dialer so teardown does not affect
+		// connections opened by other API clients in the process.
+		closeAllConns, err = updateDialer(clientConfig)
 		if err != nil {
 			return nil, nil, err
 		}
+		runlifecycle.CleanupAfterRun(ctx, closeAllConns)
+	}
+	var onHeartbeatFailure func()
+	if disableHTTP2 {
+		logger.Info("HTTP2 has been explicitly disabled, updating Kubelet client Dialer to forcefully close active connections on heartbeat failures")
+		onHeartbeatFailure = closeAllConns
 	} else {
-		onHeartbeatFailure = func() {
-			utilnet.CloseIdleConnectionsFor(clientConfig.Transport)
-		}
+		onHeartbeatFailure = func() { utilnet.CloseIdleConnectionsFor(clientConfig.Transport) }
 	}
 	clientConfig.Wrap(tracing.WrapperFor(tp))
 	return clientConfig, onHeartbeatFailure, nil
@@ -1152,7 +1243,7 @@ func updateDialer(clientConfig *restclient.Config) (func(), error) {
 // buildClientCertificateManager creates a certificate manager that will use certConfig to request a client certificate
 // if no certificate is available, or the most recent clientConfig (which is assumed to point to the cert that the manager will
 // write out).
-func buildClientCertificateManager(certConfig, clientConfig *restclient.Config, certDir string, nodeName types.NodeName) (certificate.Manager, error) {
+func buildClientCertificateManager(ctx context.Context, certConfig, clientConfig *restclient.Config, certDir string, nodeName types.NodeName) (certificate.Manager, error) {
 	newClientsetFn := func(current *tls.Certificate) (clientset.Interface, error) {
 		// If we have a valid certificate, use that to fetch CSRs. Otherwise use the bootstrap
 		// credentials. In the future it would be desirable to change the behavior of bootstrap
@@ -1165,7 +1256,7 @@ func buildClientCertificateManager(certConfig, clientConfig *restclient.Config, 
 		return clientset.NewForConfig(config)
 	}
 
-	return kubeletcertificate.NewKubeletClientCertificateManager(
+	return kubeletcertificate.NewKubeletClientCertificateManagerWithContext(ctx,
 		certDir,
 		nodeName,
 
@@ -1346,18 +1437,20 @@ func RunKubelet(ctx context.Context, kubeServer *options.KubeletServer, kubeDeps
 
 func startKubelet(ctx context.Context, k kubelet.Bootstrap, podCfg *config.PodConfig, kubeCfg *kubeletconfiginternal.KubeletConfiguration, kubeDeps *kubelet.Dependencies, enableServer bool) {
 	// start the kubelet
-	go k.Run(ctx, podCfg.Updates())
+	runlifecycle.GoForRun(ctx, func() { k.Run(ctx, podCfg.Updates()) })
 
 	// start the kubelet server
 	if enableServer {
-		go k.ListenAndServe(ctx, kubeCfg, kubeDeps.TLSConfig, kubeDeps.Auth, kubeDeps.TracerProvider)
+		runlifecycle.GoForRun(ctx, func() { k.ListenAndServe(ctx, kubeCfg, kubeDeps.TLSConfig, kubeDeps.Auth, kubeDeps.TracerProvider) })
 	}
 	if kubeCfg.ReadOnlyPort > 0 {
-		go k.ListenAndServeReadOnly(ctx, netutils.ParseIPSloppy(kubeCfg.Address), uint(kubeCfg.ReadOnlyPort), kubeDeps.TracerProvider)
+		runlifecycle.GoForRun(ctx, func() {
+			k.ListenAndServeReadOnly(ctx, netutils.ParseIPSloppy(kubeCfg.Address), uint(kubeCfg.ReadOnlyPort), kubeDeps.TracerProvider)
+		})
 	}
 
-	go k.ListenAndServePodResources(ctx)
-	go k.ListenAndServePods(ctx)
+	runlifecycle.GoForRun(ctx, func() { k.ListenAndServePodResources(ctx) })
+	runlifecycle.GoForRun(ctx, func() { k.ListenAndServePods(ctx) })
 }
 
 func createAndInitKubelet(
@@ -1437,7 +1530,7 @@ func parseResourceList(m map[string]string) (v1.ResourceList, error) {
 	return rl, nil
 }
 
-func newTracerProvider(s *options.KubeletServer) (oteltrace.TracerProvider, error) {
+func newTracerProvider(ctx context.Context, s *options.KubeletServer) (oteltrace.TracerProvider, error) {
 	if s.KubeletConfiguration.Tracing == nil {
 		return noopoteltrace.NewTracerProvider(), nil
 	}
@@ -1451,12 +1544,14 @@ func newTracerProvider(s *options.KubeletServer) (oteltrace.TracerProvider, erro
 			semconv.HostNameKey.String(hostname),
 		),
 	}
-	tp, err := tracing.NewProvider(context.Background(), s.KubeletConfiguration.Tracing, []otlptracegrpc.Option{}, resourceOpts)
+	tp, err := tracing.NewProvider(ctx, s.KubeletConfiguration.Tracing, []otlptracegrpc.Option{}, resourceOpts)
 	if err != nil {
 		return nil, fmt.Errorf("could not configure tracer provider: %w", err)
 	}
 	return tp, nil
 }
+
+var registerCRILosingSupport sync.Once
 
 func getCgroupDriverFromCRI(ctx context.Context, s *options.KubeletServer, kubeDeps *kubelet.Dependencies) error {
 	logger := klog.FromContext(ctx)
@@ -1471,16 +1566,23 @@ func getCgroupDriverFromCRI(ctx context.Context, s *options.KubeletServer, kubeD
 	for range 3 {
 		runtimeConfig, err = kubeDeps.RemoteRuntimeService.RuntimeConfig(ctx)
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			s, ok := status.FromError(err)
 			if !ok || s.Code() != codes.Unimplemented {
 				// We could introduce a backoff delay or jitter, but this is largely catching cases
 				// where the runtime is still starting up and we request too early.
 				// Give it a little more time.
-				time.Sleep(time.Second * 2)
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(2 * time.Second):
+				}
 				continue
 			}
 			// CRI implementation doesn't support RuntimeConfig, fallback
-			legacyregistry.MustRegister(kubeletmetrics.CRILosingSupport)
+			registerCRILosingSupport.Do(func() { legacyregistry.MustRegister(kubeletmetrics.CRILosingSupport) })
 			kubeletmetrics.CRILosingSupport.WithLabelValues("1.38.0").Inc()
 			logger.Info("CRI implementation should be updated to support RuntimeConfig. Falling back to using cgroupDriver from kubelet config.")
 			return nil

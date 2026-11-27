@@ -51,6 +51,7 @@ import (
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
 	kubeletmetrics "k8s.io/kubernetes/pkg/kubelet/metrics"
 	"k8s.io/kubernetes/pkg/kubelet/pluginmanager/cache"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 	schedutil "k8s.io/kubernetes/pkg/scheduler/util"
 )
 
@@ -173,7 +174,10 @@ func (m *Manager) Start(ctx context.Context, activePods ActivePodsFunc, getNode 
 	m.initDRAPluginManager(ctx, getNode, defaultWipingDelay)
 	m.activePods = activePods
 	m.sourcesReady = sourcesReady
-	go wait.UntilWithContext(ctx, func(ctx context.Context) { m.reconcileLoop(ctx) }, m.reconcilePeriod)
+	runlifecycle.CleanupAfterRun(ctx, m.Stop)
+	runlifecycle.GoForRun(ctx, func() {
+		wait.UntilWithContext(ctx, m.reconcileLoop, m.reconcilePeriod)
+	})
 	return nil
 }
 

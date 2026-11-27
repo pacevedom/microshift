@@ -41,6 +41,7 @@ import (
 	"k8s.io/kubernetes/pkg/kubelet/events"
 	"k8s.io/kubernetes/pkg/kubelet/images/pullmanager"
 	"k8s.io/kubernetes/pkg/kubelet/metrics"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 	"k8s.io/kubernetes/pkg/util/parsers"
 	"k8s.io/utils/ptr"
 )
@@ -84,12 +85,29 @@ func NewImageManager(
 	burst int,
 	podPullingTimeRecorder ImagePodPullingTimeRecorder,
 ) ImageManager {
+	return NewImageManagerWithContext(context.Background(), recorder, nodeKeyring, imageService, imagePullManager, imageBackOff, serialized, maxParallelImagePulls, qps, burst, podPullingTimeRecorder)
+}
+
+// NewImageManagerWithContext scopes serialized image pulls to the managed kubelet run.
+func NewImageManagerWithContext(
+	ctx context.Context,
+	recorder record.EventRecorder,
+	nodeKeyring credentialprovider.DockerKeyring,
+	imageService kubecontainer.ImageService,
+	imagePullManager pullmanager.ImagePullManager,
+	imageBackOff *flowcontrol.Backoff,
+	serialized bool,
+	maxParallelImagePulls *int32,
+	qps float32,
+	burst int,
+	podPullingTimeRecorder ImagePodPullingTimeRecorder,
+) ImageManager {
 
 	imageService = throttleImagePulling(imageService, qps, burst)
 
 	var puller imagePuller
 	if serialized {
-		puller = newSerialImagePuller(imageService)
+		puller = newSerialImagePuller(ctx, imageService)
 	} else {
 		puller = newParallelImagePuller(imageService, maxParallelImagePulls)
 	}
@@ -362,9 +380,21 @@ func (m *imageManager) pullImage(ctx context.Context, logPrefix string, objRef *
 	m.logIt(logger, objRef, v1.EventTypeNormal, events.PullingImage, logPrefix, fmt.Sprintf("Pulling image %q", image))
 	startTime := time.Now()
 
-	pullChan := make(chan pullResult)
-	go m.puller.pullImage(ctx, imgSpec, pullCredentials, pullChan, podSandboxConfig)
-	imagePullResult := <-pullChan
+	// A buffered reply allows the worker to finish if the managed run is stopped
+	// while the request is in flight. Dispatching is synchronous so the caller
+	// also joins parallel pulls before returning.
+	pullChan := make(chan pullResult, 1)
+	m.puller.pullImage(ctx, imgSpec, pullCredentials, pullChan, podSandboxConfig)
+	var imagePullResult pullResult
+	var stop <-chan struct{}
+	if runlifecycle.IsRunManaged(ctx) {
+		stop = ctx.Done()
+	}
+	select {
+	case imagePullResult = <-pullChan:
+	case <-stop:
+		return "", "", ctx.Err()
+	}
 	if imagePullResult.err != nil {
 		m.logIt(logger, objRef, v1.EventTypeWarning, events.FailedToPullImage, logPrefix, fmt.Sprintf("Failed to pull image %q: %v", image, imagePullResult.err))
 		m.backOff.Next(backOffKey, m.backOff.Clock.Now())

@@ -27,6 +27,7 @@ import (
 	api "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
 	v1helper "k8s.io/kubernetes/pkg/apis/core/v1/helper"
 	"k8s.io/kubernetes/pkg/kubelet/pluginmanager/cache"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 )
 
 func (s *server) GetPluginHandler(ctx context.Context) cache.PluginHandler {
@@ -76,26 +77,40 @@ func (s *server) ValidatePlugin(ctx context.Context, pluginName string, endpoint
 
 func (s *server) connectClient(ctx context.Context, name string, socketPath string) error {
 	logger := klog.FromContext(ctx)
+	watchCtx := ctx
+	if s.runCtx != nil {
+		if err := s.runCtx.Err(); err != nil {
+			return err
+		}
+		watchCtx = klog.NewContext(s.runCtx, logger)
+		connectCtx, cancel := context.WithCancel(watchCtx)
+		defer cancel()
+		stop := context.AfterFunc(ctx, cancel)
+		defer stop()
+		ctx = connectCtx
+	}
 	c := NewPluginClient(name, socketPath, s.chandler)
 
 	s.registerClient(logger, name, c)
 	if err := c.Connect(ctx); err != nil {
 		// Need to re-connect the client if connection fails
-		s.deregisterClient(logger, name, socketPath)
+		s.deregisterClient(logger, name, c)
 		logger.Error(err, "Failed to connect to new client", "resource", name, "socketPath", socketPath)
 		return err
 	}
 
 	logger.V(2).Info("Connected to new client", "resource", name, "socketPath", socketPath)
-	go func() {
-		s.runClient(ctx, name, c)
-	}()
+	runlifecycle.GoForRun(watchCtx, func() {
+		s.runClient(watchCtx, name, c)
+	})
 
 	return nil
 }
 
 func (s *server) disconnectClient(logger klog.Logger, name string, c Client) error {
-	s.deregisterClient(logger, name, c.SocketPath())
+	if !s.deregisterClient(logger, name, c) {
+		return nil
+	}
 	return c.Disconnect(logger)
 }
 func (s *server) registerClient(logger klog.Logger, name string, c Client) {
@@ -106,38 +121,34 @@ func (s *server) registerClient(logger klog.Logger, name string, c Client) {
 	logger.V(2).Info("Registered client", "name", name, "socketPath", c.SocketPath())
 }
 
-func (s *server) deregisterClient(logger klog.Logger, name string, socketPath string) {
+func (s *server) deregisterClient(logger klog.Logger, name string, target Client) bool {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
-	// When a client is deregistered, we will rebuild the clients array, removing the given client.
-	// We intentionally avoid mutating in place.
-	// We only remove the connection when both the client name and socket path matches.
-	// This ensures if there is two connections with same client name, only that specific client is removed.
-	var newClients []Client
-	for _, c := range s.clients[name] {
-		if c.SocketPath() == socketPath {
-			logger.V(2).Info("Deregistered client", "name", name, "socketPath", socketPath)
+	clients := s.clients[name]
+	for i, c := range clients {
+		if c != target {
 			continue
 		}
-		newClients = append(newClients, c)
+		// Another registration may use the same socket; only remove
+		// this connection. Do not mutate a slice held by visitClients.
+		if len(clients) == 1 {
+			delete(s.clients, name)
+		} else {
+			remaining := make([]Client, len(clients)-1)
+			copy(remaining, clients[:i])
+			copy(remaining[i:], clients[i+1:])
+			s.clients[name] = remaining
+		}
+		logger.V(2).Info("Deregistered client", "name", name, "socketPath", c.SocketPath())
+		return true
 	}
-
-	if len(newClients) == 0 {
-		delete(s.clients, name)
-	} else {
-		s.clients[name] = newClients
-	}
+	return false
 }
 
 func (s *server) runClient(ctx context.Context, name string, c Client) {
 	logger := klog.FromContext(ctx)
 	c.Run(ctx)
-
-	c = s.getClient(name, c.SocketPath())
-	if c == nil {
-		return
-	}
 
 	if err := s.disconnectClient(logger, name, c); err != nil {
 		logger.Error(err, "Unable to disconnect client", "resource", name, "client", c)

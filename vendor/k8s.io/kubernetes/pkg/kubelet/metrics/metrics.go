@@ -17,6 +17,8 @@ limitations under the License.
 package metrics
 
 import (
+	"context"
+	"fmt"
 	"sync"
 	"time"
 
@@ -28,6 +30,7 @@ import (
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/kubernetes/pkg/apis/scheduling"
 	"k8s.io/kubernetes/pkg/features"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 )
 
 // This const block defines the metric names for the kubelet metrics.
@@ -1583,8 +1586,34 @@ func Register() {
 	})
 }
 
-func RegisterCollectors(collectors ...metrics.StableCollector) {
-	legacyregistry.CustomMustRegister(collectors...)
+// RegisterRunCollectors registers fresh collectors for a kubelet run.
+// Unmanaged runs retain the legacy process-wide registration behavior.
+func RegisterRunCollectors(ctx context.Context, collectors ...metrics.StableCollector) {
+	if !runlifecycle.IsRunManaged(ctx) {
+		legacyregistry.CustomMustRegister(collectors...)
+		return
+	}
+
+	cleanups := make([]func(), 0, len(collectors))
+	cleanup := func() {
+		for i := len(cleanups) - 1; i >= 0; i-- {
+			cleanups[i]()
+		}
+	}
+	for _, collector := range collectors {
+		stop, err := legacyregistry.CustomRegisterForRun(collector)
+		if err != nil {
+			cleanup()
+			runlifecycle.FailRun(ctx, fmt.Errorf("registering kubelet collector %T: %w", collector, err))
+			return
+		}
+		if stop != nil {
+			cleanups = append(cleanups, stop)
+		}
+	}
+	if len(cleanups) > 0 {
+		runlifecycle.CleanupAfterRun(ctx, cleanup)
+	}
 }
 
 // GetGather returns the gatherer. It used by test case outside current package.

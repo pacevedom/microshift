@@ -221,47 +221,14 @@ func (s *KubeletServer) Run(ctx context.Context, ready chan<- struct{}, stopped 
 		KubeletConfiguration: *s.kubeconfig,
 	}
 
-	kubeletDeps, err := kubelet.UnsecuredDependencies(ctx, kubeletServer, utilfeature.DefaultFeatureGate)
-	if err != nil {
-		return fmt.Errorf("error fetching dependencies: %w", err)
-	}
-
-	errc := make(chan error)
-
-	// Run healthcheck probe and kubelet in parallel.
-	// No matter which ends first - if it ends with an error,
-	// it'll cause ServiceManager to trigger graceful shutdown.
-
-	// run readiness check
-	go func() {
-		// This endpoint does not use TLS, but reusing the same function without verification.
-		healthcheckStatus := util.RetryInsecureGet(ctx, "http://localhost:10248/healthz")
-		if healthcheckStatus != 200 {
-			e := fmt.Errorf("%s failed to start", s.Name())
-			klog.Error(e)
-			errc <- e
-			return
+	return util.RunWithReadiness(ctx, s.Name(), ready, func(ctx context.Context) error {
+		return kubelet.RunManaged(ctx, kubeletServer, nil, utilfeature.DefaultFeatureGate)
+	}, func(ctx context.Context) error {
+		if util.RetryInsecureGet(ctx, "http://localhost:10248/healthz") != 200 {
+			return fmt.Errorf("%s failed to start", s.Name())
 		}
-		klog.Infof("%s is ready", s.Name())
-		close(ready)
-	}()
-
-	panicChannel := make(chan any, 1)
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				panicChannel <- r
-			}
-		}()
-		errc <- kubelet.Run(ctx, kubeletServer, kubeletDeps, utilfeature.DefaultFeatureGate)
-	}()
-
-	select {
-	case err := <-errc:
-		return err
-	case perr := <-panicChannel:
-		panic(perr)
-	}
+		return nil
+	})
 }
 
 // kubeletConfigFS serves the rendered config to the upstream file loader without

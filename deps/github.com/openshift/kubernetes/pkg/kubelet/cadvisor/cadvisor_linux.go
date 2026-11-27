@@ -24,6 +24,8 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"slices"
+	"sync"
 	"time"
 
 	// Register supported container handlers.
@@ -49,12 +51,14 @@ import (
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/pkg/features"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 	"k8s.io/utils/ptr"
 )
 
 type cadvisorClient struct {
 	imageFsInfoProvider ImageFsInfoProvider
 	rootPath            string
+	start               func() error
 	manager.Manager
 }
 
@@ -94,8 +98,80 @@ func init() {
 	}
 }
 
+type observerConfig struct {
+	rootPath                  string
+	diskUsage                 bool
+	psi                       bool
+	disableContainerDiscovery bool
+}
+
+var managedObserver struct {
+	sync.Mutex
+	config      observerConfig
+	cgroupRoots []string
+	client      *cadvisorClient
+}
+
+// NewForRun binds a kubelet run to the process-owned Linux cAdvisor observer.
+// cAdvisor's Stop does not stop per-container housekeeping, and its factories
+// are process-global. Keep one observer rather than creating more workers on
+// every restart. Only the returned adapter retains the run's filesystem provider.
+func NewForRun(ctx context.Context, imageFsInfoProvider ImageFsInfoProvider, rootPath string, cgroupRoots []string, usingLegacyStats, localStorageCapacityIsolation, disableContainerDiscovery bool) (Interface, error) {
+	logger := klog.FromContext(ctx)
+	if !runlifecycle.IsRunManaged(ctx) {
+		return New(logger, imageFsInfoProvider, rootPath, cgroupRoots, usingLegacyStats, localStorageCapacityIsolation, disableContainerDiscovery)
+	}
+
+	config := observerConfig{
+		rootPath:                  path.Clean(rootPath),
+		diskUsage:                 usingLegacyStats || localStorageCapacityIsolation,
+		psi:                       utilfeature.DefaultFeatureGate.Enabled(features.KubeletPSI),
+		disableContainerDiscovery: disableContainerDiscovery,
+	}
+	managedObserver.Lock()
+	defer managedObserver.Unlock()
+	if managedObserver.client == nil {
+		roots := slices.Clone(cgroupRoots)
+		client, err := newClient(logger, nil, roots, config)
+		if err != nil {
+			return nil, err
+		}
+		// A failed Start may already have created housekeeping workers, so
+		// return the same failure instead of starting another observer.
+		client.start = sync.OnceValue(client.Manager.Start)
+		managedObserver.client = client
+		managedObserver.config = config
+		managedObserver.cgroupRoots = roots
+	} else {
+		if managedObserver.config != config || !slices.Equal(managedObserver.cgroupRoots, cgroupRoots) {
+			return nil, fmt.Errorf("process-owned cAdvisor configuration changed; restart the process to apply it (previous: %+v, cgroups %q; requested: %+v, cgroups %q)",
+				managedObserver.config, managedObserver.cgroupRoots, config, cgroupRoots)
+		}
+		if err := ensureRootPath(config.rootPath); err != nil {
+			return nil, err
+		}
+	}
+
+	client := *managedObserver.client
+	client.imageFsInfoProvider = imageFsInfoProvider
+	return &client, nil
+}
+
 // New creates a new cAdvisor Interface for linux systems.
 func New(logger klog.Logger, imageFsInfoProvider ImageFsInfoProvider, rootPath string, cgroupRoots []string, usingLegacyStats, localStorageCapacityIsolation, disableContainerDiscovery bool) (Interface, error) {
+	client, err := newClient(logger, imageFsInfoProvider, cgroupRoots, observerConfig{
+		rootPath:                  rootPath,
+		diskUsage:                 usingLegacyStats || localStorageCapacityIsolation,
+		psi:                       utilfeature.DefaultFeatureGate.Enabled(features.KubeletPSI),
+		disableContainerDiscovery: disableContainerDiscovery,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return client, nil
+}
+
+func newClient(logger klog.Logger, imageFsInfoProvider ImageFsInfoProvider, cgroupRoots []string, config observerConfig) (*cadvisorClient, error) {
 	sysFs := sysfs.NewRealSysFs()
 
 	includedMetrics := cadvisormetrics.MetricSet{
@@ -107,7 +183,7 @@ func New(logger klog.Logger, imageFsInfoProvider ImageFsInfoProvider, rootPath s
 		cadvisormetrics.OOMMetrics:          struct{}{},
 	}
 
-	if utilfeature.DefaultFeatureGate.Enabled(features.KubeletPSI) {
+	if config.psi {
 		if IsPsiEnabled(logger) {
 			includedMetrics[cadvisormetrics.PressureMetrics] = struct{}{}
 		} else {
@@ -115,7 +191,7 @@ func New(logger klog.Logger, imageFsInfoProvider ImageFsInfoProvider, rootPath s
 		}
 	}
 
-	if usingLegacyStats || localStorageCapacityIsolation {
+	if config.diskUsage {
 		includedMetrics[cadvisormetrics.DiskUsageMetrics] = struct{}{}
 	}
 
@@ -123,7 +199,7 @@ func New(logger klog.Logger, imageFsInfoProvider ImageFsInfoProvider, rootPath s
 	housekeepingConfig := manager.HousekeepingConfig{
 		Interval:                  &duration,
 		AllowDynamic:              ptr.To(allowDynamicHousekeeping),
-		DisableContainerDiscovery: disableContainerDiscovery,
+		DisableContainerDiscovery: config.disableContainerDiscovery,
 	}
 
 	// Create the cAdvisor container manager.
@@ -132,24 +208,35 @@ func New(logger klog.Logger, imageFsInfoProvider ImageFsInfoProvider, rootPath s
 		return nil, err
 	}
 
-	if _, err := os.Stat(rootPath); err != nil {
-		if os.IsNotExist(err) {
-			if err := os.MkdirAll(path.Clean(rootPath), 0750); err != nil {
-				return nil, fmt.Errorf("error creating root directory %q: %v", rootPath, err)
-			}
-		} else {
-			return nil, fmt.Errorf("failed to Stat %q: %v", rootPath, err)
-		}
+	if err := ensureRootPath(config.rootPath); err != nil {
+		return nil, err
 	}
 
 	return &cadvisorClient{
 		imageFsInfoProvider: imageFsInfoProvider,
-		rootPath:            rootPath,
+		rootPath:            config.rootPath,
 		Manager:             m,
 	}, nil
 }
 
+func ensureRootPath(rootPath string) error {
+	if _, err := os.Stat(rootPath); err != nil {
+		if os.IsNotExist(err) {
+			if err := os.MkdirAll(path.Clean(rootPath), 0750); err != nil {
+				return fmt.Errorf("error creating root directory %q: %v", rootPath, err)
+			}
+		} else {
+			return fmt.Errorf("failed to Stat %q: %v", rootPath, err)
+		}
+	}
+
+	return nil
+}
+
 func (cc *cadvisorClient) Start() error {
+	if cc.start != nil {
+		return cc.start()
+	}
 	return cc.Manager.Start()
 }
 

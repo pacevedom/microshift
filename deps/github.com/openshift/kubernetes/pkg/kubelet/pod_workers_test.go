@@ -406,6 +406,7 @@ func createPodWorkersWithLogger(logger klog.Logger) (*podWorkers, *containertest
 	fakeQueue := &fakeQueue{}
 	clock := clocktesting.NewFakePassiveClock(time.Unix(1, 0))
 	w := newPodWorkers(
+		context.Background(),
 		&podSyncerFuncs{
 			syncPod: func(ctx context.Context, updateType kubetypes.SyncPodType, pod, mirrorPod *v1.Pod, podStatus *kubecontainer.PodStatus) (bool, func(), error) {
 				func() {
@@ -2163,6 +2164,7 @@ func TestFakePodWorkers(t *testing.T) {
 	realPodSyncer.syncPod = kubeletForRealWorkers.SyncPodWithWaitGroup
 
 	realPodWorkers := newPodWorkers(
+		context.Background(),
 		realPodSyncer,
 		fakeRecorder,
 		queue.NewBasicWorkQueue(&clock.RealClock{}),

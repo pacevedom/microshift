@@ -19,6 +19,7 @@ limitations under the License.
 package systemd
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -151,13 +152,22 @@ func (bus *DBusCon) MonitorShutdown(logger klog.Logger) (<-chan bool, error) {
 	bus.SystemBus.Signal(busChan)
 
 	shutdownChan := make(chan bool, 1)
-
+	var stop <-chan struct{}
+	if conn, ok := bus.SystemBus.(interface{ Context() context.Context }); ok {
+		stop = conn.Context().Done()
+	}
 	go func() {
+		defer close(shutdownChan)
 		for {
-			event, ok := <-busChan
-			if !ok {
-				close(shutdownChan)
+			var event *dbus.Signal
+			var ok bool
+			select {
+			case <-stop:
 				return
+			case event, ok = <-busChan:
+				if !ok {
+					return
+				}
 			}
 			if event == nil || len(event.Body) == 0 {
 				logger.Error(nil, "Failed obtaining shutdown event, PrepareForShutdown event was empty")
@@ -168,7 +178,11 @@ func (bus *DBusCon) MonitorShutdown(logger klog.Logger) (<-chan bool, error) {
 				logger.Error(nil, "Failed obtaining shutdown event, PrepareForShutdown event was not bool type as expected")
 				continue
 			}
-			shutdownChan <- shutdownActive
+			select {
+			case shutdownChan <- shutdownActive:
+			case <-stop:
+				return
+			}
 		}
 	}()
 

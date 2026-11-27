@@ -19,6 +19,7 @@ limitations under the License.
 package cm
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strconv"
@@ -29,12 +30,14 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/util/wait"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/klog/v2"
 	kubefeatures "k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/kubelet/events"
 	"k8s.io/kubernetes/pkg/kubelet/stats/pidlimit"
 	kubetypes "k8s.io/kubernetes/pkg/kubelet/types"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 )
 
 const (
@@ -66,7 +69,8 @@ func (cm *containerManagerImpl) createNodeAllocatableCgroups(logger klog.Logger)
 }
 
 // enforceNodeAllocatableCgroups enforce Node Allocatable Cgroup settings.
-func (cm *containerManagerImpl) enforceNodeAllocatableCgroups(logger klog.Logger) error {
+func (cm *containerManagerImpl) enforceNodeAllocatableCgroups(ctx context.Context) error {
+	logger := klog.FromContext(ctx)
 	nc := cm.NodeConfig.NodeAllocatableConfig
 
 	// We need to update limits on node allocatable cgroup no matter what because
@@ -105,18 +109,24 @@ func (cm *containerManagerImpl) enforceNodeAllocatableCgroups(logger klog.Logger
 	// Update limits on non root cgroup-root to be safe since the default limits for CPU can be too low.
 	// Check if cgroupRoot is set to a non-empty value (empty would be the root container)
 	if len(cm.cgroupRoot) > 0 {
-		go func() {
-			for {
+		runlifecycle.GoForRun(ctx, func() {
+			retryCtx := context.Background()
+			if runlifecycle.IsRunManaged(ctx) {
+				retryCtx = ctx
+			}
+			retryCtx, done := context.WithCancel(retryCtx)
+			defer done()
+			wait.Until(func() {
 				err := cm.cgroupManager.Update(logger, cgroupConfig)
 				if err == nil {
 					cm.recorder.Event(nodeRef, v1.EventTypeNormal, events.SuccessfulNodeAllocatableEnforcement, "Updated Node Allocatable limit across pods")
+					done()
 					return
 				}
 				message := fmt.Sprintf("Failed to update Node Allocatable Limits %q: %v", cm.cgroupRoot, err)
 				cm.recorder.Event(nodeRef, v1.EventTypeWarning, events.FailedNodeAllocatableEnforcement, message)
-				time.Sleep(time.Minute)
-			}
-		}()
+			}, time.Minute, retryCtx.Done())
+		})
 	}
 	// Now apply kube reserved and system reserved limits if required.
 	if nc.EnforceNodeAllocatable.Has(kubetypes.SystemReservedEnforcementKey) {

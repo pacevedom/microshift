@@ -18,10 +18,26 @@ package app
 
 import (
 	"context"
+	"os"
+
+	"golang.org/x/sys/unix"
 
 	"k8s.io/klog/v2"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 	"k8s.io/utils/inotify"
 )
+
+func acquireRunLock(path string) (func(), error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return func() { f.Close() }, nil
+}
 
 func watchForLockfileContention(ctx context.Context, path string, done chan struct{}) error {
 	logger := klog.FromContext(ctx)
@@ -35,15 +51,16 @@ func watchForLockfileContention(ctx context.Context, path string, done chan stru
 		watcher.Close()
 		return err
 	}
-	go func() {
+	runlifecycle.GoForRun(ctx, func() {
+		defer watcher.Close()
+		defer close(done)
 		select {
 		case ev := <-watcher.Event:
 			logger.Info("Inotify event", "event", ev)
-		case err = <-watcher.Error:
+		case err := <-watcher.Error:
 			logger.Error(err, "inotify watcher error")
+		case <-ctx.Done():
 		}
-		close(done)
-		watcher.Close()
-	}()
+	})
 	return nil
 }

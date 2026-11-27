@@ -130,20 +130,26 @@ func (c *DynamicCertKeyPairContent) RunOnce(ctx context.Context) error {
 // Run starts the controller and blocks until context is killed.
 func (c *DynamicCertKeyPairContent) Run(ctx context.Context, workers int) {
 	defer utilruntime.HandleCrashWithContext(ctx)
-	defer c.queue.ShutDown()
+	var group wait.Group
+	defer func() {
+		c.queue.ShutDown()
+		group.Wait()
+	}()
 
 	klog.InfoS("Starting controller", "name", c.name)
 	defer klog.InfoS("Shutting down controller", "name", c.name)
 
 	// doesn't matter what workers say, only start one.
-	go wait.Until(c.runWorker, time.Second, ctx.Done())
+	group.Start(func() { wait.Until(c.runWorker, time.Second, ctx.Done()) })
 
 	// start the loop that watches the cert and key files until stopCh is closed.
-	go wait.Until(func() {
-		if err := c.watchCertKeyFile(ctx.Done()); err != nil {
-			klog.ErrorS(err, "Failed to watch cert and key file, will retry later")
-		}
-	}, time.Minute, ctx.Done())
+	group.Start(func() {
+		wait.Until(func() {
+			if err := c.watchCertKeyFile(ctx.Done()); err != nil {
+				klog.ErrorS(err, "Failed to watch cert and key file, will retry later")
+			}
+		}, time.Minute, ctx.Done())
+	})
 
 	<-ctx.Done()
 }

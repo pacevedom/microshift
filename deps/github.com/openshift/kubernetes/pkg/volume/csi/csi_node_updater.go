@@ -17,6 +17,7 @@ limitations under the License.
 package csi
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"time"
@@ -24,12 +25,15 @@ import (
 	v1 "k8s.io/api/storage/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 )
 
 // csiNodeUpdater watches for changes to CSIDriver objects and manages the lifecycle
 // of per-driver goroutines that periodically update CSINodeDriver.Allocatable information
 // based on the NodeAllocatableUpdatePeriodSeconds setting.
 type csiNodeUpdater struct {
+	ctx context.Context
+
 	// Informer for CSIDriver objects
 	driverInformer cache.SharedIndexInformer
 
@@ -46,6 +50,7 @@ func NewCSINodeUpdater(driverInformer cache.SharedIndexInformer) (*csiNodeUpdate
 		return nil, fmt.Errorf("driverInformer must not be nil")
 	}
 	return &csiNodeUpdater{
+		ctx:            context.Background(),
 		driverInformer: driverInformer,
 		driverUpdaters: sync.Map{},
 	}, nil
@@ -153,7 +158,7 @@ func (u *csiNodeUpdater) syncDriverUpdater(driverName string) {
 	}
 
 	// Start the periodic update goroutine.
-	go u.runPeriodicUpdate(driverName, period, newStopCh)
+	runlifecycle.GoForRun(u.ctx, func() { u.runPeriodicUpdate(driverName, period, newStopCh) })
 }
 
 // unregisterDriver stops any running periodic update goroutine for the given driver.
@@ -173,8 +178,10 @@ func (u *csiNodeUpdater) runPeriodicUpdate(driverName string, period time.Durati
 	klog.V(7).InfoS("Starting periodic updates for driver", "driver", driverName, "period", period)
 	for {
 		select {
+		case <-u.ctx.Done():
+			return
 		case <-ticker.C:
-			if err := updateCSIDriver(driverName); err != nil {
+			if err := updateCSIDriver(u.ctx, driverName); err != nil {
 				klog.ErrorS(err, "Failed to update CSIDriver", "driver", driverName)
 			}
 		case <-stopCh:

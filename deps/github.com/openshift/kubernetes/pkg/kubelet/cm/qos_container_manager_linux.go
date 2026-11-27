@@ -39,6 +39,7 @@ import (
 	kubeletconfig "k8s.io/kubernetes/pkg/kubelet/apis/config"
 	"k8s.io/kubernetes/pkg/kubelet/managed"
 	kubeletmetrics "k8s.io/kubernetes/pkg/kubelet/metrics"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 )
 
 const (
@@ -177,12 +178,18 @@ func (m *qosContainerManagerImpl) Start(ctx context.Context, getNodeAllocatable 
 
 	// update qos cgroup tiers on startup and in periodic intervals
 	// to ensure desired state is in sync with actual state.
-	go wait.Until(func() {
-		err := m.UpdateCgroups(logger)
-		if err != nil {
-			logger.Info("Failed to reserve QoS requests", "err", err)
-		}
-	}, periodicQOSCgroupUpdateInterval, wait.NeverStop)
+	stopCh := wait.NeverStop
+	if runlifecycle.IsRunManaged(ctx) {
+		stopCh = ctx.Done()
+	}
+	runlifecycle.GoForRun(ctx, func() {
+		wait.Until(func() {
+			err := m.UpdateCgroups(logger)
+			if err != nil {
+				logger.Info("Failed to reserve QoS requests", "err", err)
+			}
+		}, periodicQOSCgroupUpdateInterval, stopCh)
+	})
 
 	return nil
 }

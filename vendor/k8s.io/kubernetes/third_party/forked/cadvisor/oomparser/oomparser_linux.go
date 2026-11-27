@@ -121,20 +121,39 @@ func New() (*OomParser, error) {
 	return &OomParser{parser: parser}, nil
 }
 
+// Close releases the kernel log reader, including when streaming never started.
+func (p *OomParser) Close() error {
+	return p.parser.Close()
+}
+
 // StreamOoms writes an OomInstance to outStream for every OOM event found in the
 // kernel log. It blocks and should be called from a goroutine.
 func (p *OomParser) StreamOoms(ctx context.Context, outStream chan<- *OomInstance) {
 	logger := klog.FromContext(ctx)
 	kmsgEntries := make(chan kmsgparser.Message, 32)
+	parserDone := make(chan struct{})
+	closed := make(chan struct{})
+	stopClose := context.AfterFunc(ctx, func() {
+		_ = p.Close()
+		close(closed)
+	})
+	defer func() {
+		if !stopClose() {
+			<-closed
+		}
+		<-parserDone
+	}()
 	go func() {
-		defer func() { _ = p.parser.Close() }()
+		defer close(parserDone)
+		defer func() { _ = p.Close() }()
 		if err := p.parser.Parse(kmsgEntries); err != nil {
 			logger.Error(err, "Exiting kmsg parse; OOM events will not be reported")
 		}
 	}()
 
 	for msg := range kmsgEntries {
-		if !checkIfStartOfOomMessages(msg.Message) {
+		// Drain pending messages so Parse can return after Close.
+		if ctx.Err() != nil || !checkIfStartOfOomMessages(msg.Message) {
 			continue
 		}
 		oom := &OomInstance{
@@ -158,7 +177,12 @@ func (p *OomParser) StreamOoms(ctx context.Context, outStream chan<- *OomInstanc
 				break
 			}
 		}
-		outStream <- oom
+		select {
+		case outStream <- oom:
+		case <-ctx.Done():
+		}
 	}
-	logger.Error(nil, "Stopped receiving OOM notifications; OOM events will not be reported")
+	if ctx.Err() == nil {
+		logger.Error(nil, "Stopped receiving OOM notifications; OOM events will not be reported")
+	}
 }

@@ -17,6 +17,7 @@ limitations under the License.
 package app
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -30,6 +31,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/kubernetes/cmd/kubelet/app/options"
 	kubeletconfiginternal "k8s.io/kubernetes/pkg/kubelet/apis/config"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 )
 
 func TestValueOfAllocatableResources(t *testing.T) {
@@ -586,4 +588,24 @@ func TestMarshalKubeletConfigForLog(t *testing.T) {
 
 	// The helper must not mutate the caller's config when masking.
 	require.Equal(t, []string{"Bearer super-secret-token"}, kc.StaticPodURLHeader["Authorization"])
+}
+
+func TestManagedConfigzOwnership(t *testing.T) {
+	cfg := &kubeletconfiginternal.KubeletConfiguration{}
+	withRun := func(check func(context.Context)) {
+		ctx, stop := runlifecycle.WithRunLifecycle(t.Context())
+		defer func() { require.NoError(t, stop()) }()
+		check(ctx)
+	}
+	withRun(func(ctx context.Context) {
+		require.NoError(t, initConfigz(ctx, cfg))
+		withRun(func(otherCtx context.Context) {
+			require.Error(t, initConfigz(otherCtx, cfg))
+		})
+		// A run that failed to register configz must not delete its owner's entry.
+		require.Error(t, initConfigz(ctx, cfg))
+	})
+	withRun(func(ctx context.Context) {
+		require.NoError(t, initConfigz(ctx, cfg))
+	})
 }

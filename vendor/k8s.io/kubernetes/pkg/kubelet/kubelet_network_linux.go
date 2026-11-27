@@ -19,10 +19,12 @@ limitations under the License.
 package kubelet
 
 import (
+	"context"
 	"time"
 
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/klog/v2"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 	utiliptables "k8s.io/kubernetes/pkg/util/iptables"
 )
 
@@ -35,7 +37,12 @@ const (
 	KubeFirewallChain utiliptables.Chain = "KUBE-FIREWALL"
 )
 
-func (kl *Kubelet) initNetworkUtil(logger klog.Logger) {
+func (kl *Kubelet) initNetworkUtil(ctx context.Context) {
+	logger := klog.FromContext(ctx)
+	stop := wait.NeverStop
+	if runlifecycle.IsRunManaged(ctx) {
+		stop = ctx.Done()
+	}
 	iptClients := utiliptables.NewBestEffort()
 	if len(iptClients) == 0 {
 		// We don't log this as an error because kubelet itself doesn't need any
@@ -51,12 +58,14 @@ func (kl *Kubelet) initNetworkUtil(logger klog.Logger) {
 		iptClient := iptClients[family]
 		if kl.syncIPTablesRules(logger, iptClient) {
 			logger.Info("Initialized iptables rules.", "protocol", iptClient.Protocol())
-			go iptClient.Monitor(
-				utiliptables.Chain("KUBE-KUBELET-CANARY"),
-				[]utiliptables.Table{utiliptables.TableMangle, utiliptables.TableNAT, utiliptables.TableFilter},
-				func() { kl.syncIPTablesRules(logger, iptClient) },
-				1*time.Minute, wait.NeverStop,
-			)
+			runlifecycle.GoForRun(ctx, func() {
+				iptClient.Monitor(
+					utiliptables.Chain("KUBE-KUBELET-CANARY"),
+					[]utiliptables.Table{utiliptables.TableMangle, utiliptables.TableNAT, utiliptables.TableFilter},
+					func() { kl.syncIPTablesRules(logger, iptClient) },
+					1*time.Minute, stop,
+				)
+			})
 		} else {
 			logger.Info("Failed to initialize iptables rules; some functionality may be missing.", "protocol", iptClient.Protocol())
 		}

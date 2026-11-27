@@ -41,6 +41,7 @@ import (
 	"k8s.io/kubernetes/pkg/kubelet/metrics"
 	kubetypes "k8s.io/kubernetes/pkg/kubelet/types"
 	"k8s.io/kubernetes/pkg/kubelet/util/queue"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 	"k8s.io/utils/clock"
 )
 
@@ -570,6 +571,9 @@ func (s *podSyncStatus) mergeLastUpdate(other UpdatePodOptions) {
 // or permanently (if the phase of the pod is set to a terminal phase
 // in the pod status change).
 type podWorkers struct {
+	// runCtx is set only for an embedded, restartable kubelet.
+	runCtx context.Context
+
 	// Protects all per worker fields.
 	podLock sync.Mutex
 	// podsSynced is true once the pod worker has been synced at least once,
@@ -622,6 +626,7 @@ type podWorkers struct {
 }
 
 func newPodWorkers(
+	ctx context.Context,
 	podSyncer podSyncer,
 	recorder record.EventRecorder,
 	workQueue queue.WorkQueue,
@@ -629,7 +634,12 @@ func newPodWorkers(
 	podCache kubecontainer.ROCache,
 	allocationManager allocation.Manager,
 ) PodWorkers {
+	var runCtx context.Context
+	if runlifecycle.IsRunManaged(ctx) {
+		runCtx = ctx
+	}
 	return &podWorkers{
+		runCtx:                             runCtx,
 		podSyncStatuses:                    map[types.UID]*podSyncStatus{},
 		podUpdates:                         map[types.UID]chan struct{}{},
 		startedStaticPodsByFullname:        map[string]types.UID{},
@@ -760,6 +770,12 @@ func isPodStatusCacheTerminal(status *kubecontainer.PodStatus) bool {
 // discovered to have a terminal phase (Succeeded or Failed), or evicted by the kubelet.
 func (p *podWorkers) UpdatePod(ctx context.Context, options UpdatePodOptions) {
 	logger := klog.FromContext(ctx)
+	if p.runCtx != nil {
+		if p.runCtx.Err() != nil {
+			return
+		}
+		ctx = klog.NewContext(p.runCtx, logger)
+	}
 	// Handle when the pod is an orphan (no config) and we only have runtime status by running only
 	// the terminating part of the lifecycle. A running pod contains only a minimal set of information
 	// about the pod
@@ -970,13 +986,12 @@ func (p *podWorkers) UpdatePod(ctx context.Context, options UpdatePodOptions) {
 		}
 
 		// spawn a pod worker
-		go func() {
-			// TODO: this should be a wait.Until with backoff to handle panics, and
-			// accept a context for shutdown
+		runlifecycle.GoForRun(ctx, func() {
+			// TODO: this should be a wait.Until with backoff to handle panics.
 			defer runtime.HandleCrash()
 			defer logger.V(3).Info("Pod worker has stopped", "podUID", uid)
 			p.podWorkerLoop(ctx, uid, outCh)
-		}()
+		})
 	}
 
 	// measure the maximum latency between a call to UpdatePod and when the pod worker reacts to it
@@ -1164,7 +1179,10 @@ func (p *podWorkers) startPodSync(parentCtx context.Context, podUID types.UID) (
 
 	if status.ctx == nil || status.ctx.Err() != nil {
 		// create a context with parentCtx's values, and reuse it until it is canceled
-		status.ctx, status.cancelFn = context.WithCancel(context.WithoutCancel(parentCtx))
+		if p.runCtx == nil {
+			parentCtx = context.WithoutCancel(parentCtx)
+		}
+		status.ctx, status.cancelFn = context.WithCancel(parentCtx)
 	}
 	ctx = status.ctx
 
@@ -1244,7 +1262,19 @@ func podUIDAndRefForUpdate(update UpdatePodOptions) (types.UID, klog.ObjectRef) 
 // queued immediately and no kubelet action is required.
 func (p *podWorkers) podWorkerLoop(parentCtx context.Context, podUID types.UID, podUpdates <-chan struct{}) {
 	var lastSyncTime time.Time
-	for range podUpdates {
+	var stopped <-chan struct{}
+	if p.runCtx != nil {
+		stopped = p.runCtx.Done()
+	}
+	for {
+		select {
+		case <-stopped:
+			return
+		case _, ok := <-podUpdates:
+			if !ok || (p.runCtx != nil && p.runCtx.Err() != nil) {
+				return
+			}
+		}
 		ctx, update, canStart, canEverStart, ok := p.startPodSync(parentCtx, podUID)
 		// If we had no update waiting, it means someone initialized the channel without filling out pendingUpdate.
 		if !ok {
@@ -1285,7 +1315,11 @@ func (p *podWorkers) podWorkerLoop(parentCtx context.Context, podUID types.UID, 
 				//  Improving this latency also reduces the possibility that a terminated
 				//  container's status is garbage collected before we have a chance to update the
 				//  API server (thus losing the exit code).
-				status, err = p.podCache.GetNewerThan(update.Options.Pod.UID, lastSyncTime)
+				if p.runCtx != nil {
+					status, err = p.podCache.GetNewerThanWithContext(p.runCtx, update.Options.Pod.UID, lastSyncTime)
+				} else {
+					status, err = p.podCache.GetNewerThan(update.Options.Pod.UID, lastSyncTime)
+				}
 
 				if err != nil {
 					// This is the legacy event thrown by manage pod loop all other events are now dispatched
@@ -1728,8 +1762,14 @@ func killPodNow(ctx context.Context, podWorkers PodWorkers, recorder record.Even
 				},
 			})
 
-		// wait for either a response, or a timeout
+		// wait for either a response, a timeout, or the end of the managed run.
+		var stop <-chan struct{}
+		if runlifecycle.IsRunManaged(ctx) {
+			stop = ctx.Done()
+		}
 		select {
+		case <-stop:
+			return ctx.Err()
 		case <-ch:
 			return nil
 		case <-time.After(timeoutDuration):

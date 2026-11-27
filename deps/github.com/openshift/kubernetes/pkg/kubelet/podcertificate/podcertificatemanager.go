@@ -49,6 +49,7 @@ import (
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 )
 
 // PodManager is a local wrapper interface for pod.Manager.
@@ -336,14 +337,17 @@ func (m *IssuingManager) queueAllProjectionsForPod(uid types.UID) {
 }
 
 func (m *IssuingManager) Run(ctx context.Context) {
+	if runlifecycle.IsRunManaged(ctx) {
+		defer m.projectionQueue.ShutDown()
+	}
 	logger := klog.FromContext(ctx)
 	logger.Info("podcertificate.IssuingManager starting up")
 	if !cache.WaitForCacheSync(ctx.Done(), m.pcrInformer.HasSynced, m.nodeInformer.HasSynced) {
 		return
 	}
 
-	go wait.JitterUntilWithContext(ctx, m.runRefreshPass, 1*time.Minute, 1.0, false)
-	go wait.UntilWithContext(ctx, m.runProjectionProcessor, time.Second)
+	runlifecycle.GoForRun(ctx, func() { wait.JitterUntilWithContext(ctx, m.runRefreshPass, 1*time.Minute, 1.0, false) })
+	runlifecycle.GoForRun(ctx, func() { wait.UntilWithContext(ctx, m.runProjectionProcessor, time.Second) })
 	<-ctx.Done()
 
 	m.projectionQueue.ShutDown()

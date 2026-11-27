@@ -41,6 +41,7 @@ import (
 	"k8s.io/kubernetes/pkg/kubelet/container"
 	"k8s.io/kubernetes/pkg/kubelet/events"
 	"k8s.io/kubernetes/pkg/kubelet/metrics"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 	"k8s.io/kubernetes/pkg/kubelet/util/sliceutils"
 )
 
@@ -217,22 +218,26 @@ func NewImageGCManager(runtime container.Runtime, statsProvider StatsProvider, p
 
 func (im *realImageGCManager) Start(ctx context.Context) {
 	logger := klog.FromContext(ctx)
-	go wait.UntilWithContext(ctx, func(ctx context.Context) {
-		_, err := im.detectImages(ctx, time.Now())
-		if err != nil {
-			logger.Info("Failed to monitor images", "err", err)
-		}
-	}, 5*time.Minute)
+	runlifecycle.GoForRun(ctx, func() {
+		wait.UntilWithContext(ctx, func(ctx context.Context) {
+			_, err := im.detectImages(ctx, time.Now())
+			if err != nil {
+				logger.Info("Failed to monitor images", "err", err)
+			}
+		}, 5*time.Minute)
+	})
 
 	// Start a goroutine periodically updates image cache.
-	go wait.UntilWithContext(ctx, func(ctx context.Context) {
-		images, err := im.runtime.ListImages(ctx)
-		if err != nil {
-			logger.Info("Failed to update image list", "err", err)
-		} else {
-			im.imageCache.set(images)
-		}
-	}, 30*time.Second)
+	runlifecycle.GoForRun(ctx, func() {
+		wait.UntilWithContext(ctx, func(ctx context.Context) {
+			images, err := im.runtime.ListImages(ctx)
+			if err != nil {
+				logger.Info("Failed to update image list", "err", err)
+			} else {
+				im.imageCache.set(images)
+			}
+		}, 30*time.Second)
+	})
 
 }
 

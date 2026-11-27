@@ -43,6 +43,7 @@ import (
 	"k8s.io/kubernetes/pkg/kubelet/metrics"
 	"k8s.io/kubernetes/pkg/kubelet/server/stats"
 	kubelettypes "k8s.io/kubernetes/pkg/kubelet/types"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 )
 
 const (
@@ -198,14 +199,14 @@ func (m *managerImpl) Start(ctx context.Context, diskInfoProvider DiskInfoProvid
 				if err != nil {
 					logger.Info("Eviction manager: failed to create memory threshold notifier", "err", err)
 				} else {
-					go notifier.Start(ctx)
+					runlifecycle.GoForRun(ctx, func() { notifier.Start(ctx) })
 					m.thresholdNotifiers = append(m.thresholdNotifiers, notifier)
 				}
 			}
 		}
 	}
 	// start the eviction manager monitoring
-	go func() {
+	runlifecycle.GoForRun(ctx, func() {
 		for {
 			if err := ctx.Err(); err != nil {
 				logger.Info("Eviction manager: monitoring loop exiting", "err", err)
@@ -214,7 +215,7 @@ func (m *managerImpl) Start(ctx context.Context, diskInfoProvider DiskInfoProvid
 			evictedPods, err := m.synchronize(ctx, diskInfoProvider, podFunc)
 			if evictedPods != nil && err == nil {
 				logger.Info("Eviction manager: pods evicted, waiting for pod to be cleaned up", "pods", klog.KObjSlice(evictedPods))
-				m.waitForPodsCleanup(logger, podCleanedUpFunc, evictedPods)
+				m.waitForPodsCleanup(ctx, podCleanedUpFunc, evictedPods)
 			} else {
 				if err != nil {
 					logger.Error(err, "Eviction manager: failed to synchronize")
@@ -227,7 +228,7 @@ func (m *managerImpl) Start(ctx context.Context, diskInfoProvider DiskInfoProvid
 				}
 			}
 		}
-	}()
+	})
 }
 
 // IsUnderMemoryPressure returns true if the node is under memory pressure.
@@ -453,13 +454,20 @@ func (m *managerImpl) synchronize(ctx context.Context, diskInfoProvider DiskInfo
 	return nil, nil
 }
 
-func (m *managerImpl) waitForPodsCleanup(logger klog.Logger, podCleanedUpFunc PodCleanedUpFunc, pods []*v1.Pod) {
+func (m *managerImpl) waitForPodsCleanup(ctx context.Context, podCleanedUpFunc PodCleanedUpFunc, pods []*v1.Pod) {
+	logger := klog.FromContext(ctx)
+	var stop <-chan struct{}
+	if runlifecycle.IsRunManaged(ctx) {
+		stop = ctx.Done()
+	}
 	timeout := m.clock.NewTimer(podCleanupTimeout)
 	defer timeout.Stop()
 	ticker := m.clock.NewTicker(podCleanupPollFreq)
 	defer ticker.Stop()
 	for {
 		select {
+		case <-stop:
+			return
 		case <-timeout.C():
 			logger.Info("Eviction manager: timed out waiting for pods to be cleaned up", "pods", klog.KObjSlice(pods))
 			return

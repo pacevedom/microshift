@@ -42,6 +42,7 @@ import (
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/kubelet/config"
 	"k8s.io/kubernetes/pkg/kubelet/container"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 	"k8s.io/kubernetes/pkg/kubelet/volumemanager/cache"
 	"k8s.io/kubernetes/pkg/kubelet/volumemanager/metrics"
 	"k8s.io/kubernetes/pkg/kubelet/volumemanager/populator"
@@ -204,16 +205,18 @@ func NewVolumeManager(
 	volumeHealthProbeInterval time.Duration) VolumeManager {
 
 	seLinuxTranslator := util.NewSELinuxLabelTranslator()
+	executor, waitForOperations := operationexecutor.NewOperationExecutorWithWait(operationexecutor.NewOperationGenerator(
+		kubeClient,
+		volumePluginMgr,
+		recorder,
+		blockVolumePathHandler))
 	vm := &volumeManager{
 		kubeClient:          kubeClient,
 		volumePluginMgr:     volumePluginMgr,
 		desiredStateOfWorld: cache.NewDesiredStateOfWorld(volumePluginMgr, seLinuxTranslator),
 		actualStateOfWorld:  cache.NewActualStateOfWorld(nodeName, volumePluginMgr),
-		operationExecutor: operationexecutor.NewOperationExecutor(operationexecutor.NewOperationGenerator(
-			kubeClient,
-			volumePluginMgr,
-			recorder,
-			blockVolumePathHandler)),
+		operationExecutor:  executor,
+		waitForOperations:  waitForOperations,
 	}
 
 	intreeToCSITranslator := csitrans.New()
@@ -283,6 +286,7 @@ type volumeManager struct {
 	// operationExecutor is used to start asynchronous attach, detach, mount,
 	// and unmount operations.
 	operationExecutor operationexecutor.OperationExecutor
+	waitForOperations func()
 
 	// reconciler runs an asynchronous periodic loop to reconcile the
 	// desiredStateOfWorld with the actualStateOfWorld by triggering attach,
@@ -322,20 +326,32 @@ func (vm *volumeManager) Run(ctx context.Context, sourcesReady config.SourcesRea
 
 	if vm.kubeClient != nil {
 		// start informer for CSIDriver
-		go vm.volumePluginMgr.Run(ctx.Done())
+		runlifecycle.GoForRun(ctx, func() {
+			if runlifecycle.IsRunManaged(ctx) {
+				if host, ok := vm.volumePluginMgr.Host.(volume.KubeletVolumeHost); ok {
+					runlifecycle.CleanupAfterRun(ctx, host.GetInformerFactory().Shutdown)
+				}
+			}
+			vm.volumePluginMgr.Run(ctx.Done())
+		})
 	}
 
-	go vm.desiredStateOfWorldPopulator.Run(ctx, sourcesReady)
+	runlifecycle.GoForRun(ctx, func() { vm.desiredStateOfWorldPopulator.Run(ctx, sourcesReady) })
 	logger.V(2).Info("The desired_state_of_world populator starts")
 
 	logger.Info("Starting Kubelet Volume Manager")
-	go vm.reconciler.Run(ctx, ctx.Done())
+	runlifecycle.GoForRun(ctx, func() {
+		if runlifecycle.IsRunManaged(ctx) {
+			defer vm.waitForOperations()
+		}
+		vm.reconciler.Run(ctx, ctx.Done())
+	})
 
 	if vm.volumeHealthManager != nil {
-		go vm.volumeHealthManager.Run(ctx)
+		runlifecycle.GoForRun(ctx, func() { vm.volumeHealthManager.Run(ctx) })
 	}
 
-	metrics.Register(vm.actualStateOfWorld, vm.desiredStateOfWorld, vm.volumePluginMgr)
+	metrics.RegisterWithContext(ctx, vm.actualStateOfWorld, vm.desiredStateOfWorld, vm.volumePluginMgr)
 
 	<-ctx.Done()
 	logger.Info("Shutting down Kubelet Volume Manager")

@@ -46,6 +46,7 @@ import (
 	"k8s.io/kubernetes/pkg/kubelet/managed"
 	"k8s.io/kubernetes/pkg/kubelet/nodestatus"
 	"k8s.io/kubernetes/pkg/kubelet/sharedcpus"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 	volutil "k8s.io/kubernetes/pkg/volume/util"
 )
 
@@ -63,7 +64,13 @@ func (kl *Kubelet) registerWithAPIServer(ctx context.Context) {
 	step := 100 * time.Millisecond
 
 	for {
-		time.Sleep(step)
+		if runlifecycle.IsRunManaged(ctx) {
+			if !waitForKubeletRun(ctx, step) {
+				return
+			}
+		} else {
+			time.Sleep(step)
+		}
 		step = step * 2
 		if step >= 7*time.Second {
 			step = 7 * time.Second

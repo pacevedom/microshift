@@ -18,7 +18,17 @@ limitations under the License.
 
 package cadvisor
 
-import "errors"
+import (
+	"context"
+	"errors"
+
+	"k8s.io/klog/v2"
+)
+
+// NewForRun creates a platform cAdvisor adapter without Linux observer reuse.
+func NewForRun(ctx context.Context, imageFsInfoProvider ImageFsInfoProvider, rootPath string, cgroupRoots []string, usingLegacyStats, localStorageCapacityIsolation, disableContainerDiscovery bool) (Interface, error) {
+	return New(klog.FromContext(ctx), imageFsInfoProvider, rootPath, cgroupRoots, usingLegacyStats, localStorageCapacityIsolation, disableContainerDiscovery)
+}
 
 type unsupportedImageFsInfoProvider struct{}
 

@@ -35,6 +35,7 @@ import (
 	"k8s.io/kubernetes/pkg/kubelet/prober/results"
 	"k8s.io/kubernetes/pkg/kubelet/status"
 	kubeutil "k8s.io/kubernetes/pkg/kubelet/util"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 	"k8s.io/utils/clock"
 )
 
@@ -94,6 +95,8 @@ type Manager interface {
 }
 
 type manager struct {
+	runCtx context.Context
+
 	// Map of active workers for probes
 	workers map[probeKey]*worker
 	// Lock for accessing & mutating workers
@@ -125,9 +128,25 @@ func NewManager(
 	startupManager results.Manager,
 	runner kubecontainer.CommandRunner,
 	recorder record.EventRecorderLogger) Manager {
+	return NewManagerWithContext(context.Background(), statusManager, livenessManager, readinessManager, startupManager, runner, recorder)
+}
 
+// NewManagerWithContext creates a probe manager whose workers stop with a managed kubelet run.
+func NewManagerWithContext(
+	ctx context.Context,
+	statusManager status.Manager,
+	livenessManager results.Manager,
+	readinessManager results.Manager,
+	startupManager results.Manager,
+	runner kubecontainer.CommandRunner,
+	recorder record.EventRecorderLogger) Manager {
+	var runCtx context.Context
+	if runlifecycle.IsRunManaged(ctx) {
+		runCtx = ctx
+	}
 	prober := newProber(runner, recorder)
 	return &manager{
+		runCtx:           runCtx,
 		statusManager:    statusManager,
 		prober:           prober,
 		readinessManager: readinessManager,
@@ -198,7 +217,11 @@ func (m *manager) AddPod(ctx context.Context, pod *v1.Pod) {
 	// already running keeps executing in a container that is being killed until its
 	// own TimeoutSeconds elapses. The fix is a per-worker cancellable context
 	// cancelled by stop(), not the pod sync context, which cancels too early.
-	ctx = context.WithoutCancel(ctx)
+	if m.runCtx != nil {
+		ctx = klog.NewContext(m.runCtx, logger)
+	} else {
+		ctx = context.WithoutCancel(ctx)
+	}
 	key := probeKey{podUID: pod.UID}
 	for _, c := range append(pod.Spec.Containers, getRestartableInitContainers(pod)...) {
 		key.containerName = c.Name
@@ -212,7 +235,7 @@ func (m *manager) AddPod(ctx context.Context, pod *v1.Pod) {
 			}
 			w := newWorker(m, startup, pod, c)
 			m.workers[key] = w
-			go w.run(ctx)
+			runlifecycle.GoForRun(ctx, func() { w.run(ctx) })
 		}
 
 		if c.ReadinessProbe != nil {
@@ -224,7 +247,7 @@ func (m *manager) AddPod(ctx context.Context, pod *v1.Pod) {
 			}
 			w := newWorker(m, readiness, pod, c)
 			m.workers[key] = w
-			go w.run(ctx)
+			runlifecycle.GoForRun(ctx, func() { w.run(ctx) })
 		}
 
 		if c.LivenessProbe != nil {
@@ -236,7 +259,7 @@ func (m *manager) AddPod(ctx context.Context, pod *v1.Pod) {
 			}
 			w := newWorker(m, liveness, pod, c)
 			m.workers[key] = w
-			go w.run(ctx)
+			runlifecycle.GoForRun(ctx, func() { w.run(ctx) })
 		}
 	}
 }

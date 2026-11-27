@@ -2893,6 +2893,7 @@ k8s.io/kubernetes/pkg/kubelet/util/format
 k8s.io/kubernetes/pkg/kubelet/util/ioutils
 k8s.io/kubernetes/pkg/kubelet/util/manager
 k8s.io/kubernetes/pkg/kubelet/util/queue
+k8s.io/kubernetes/pkg/kubelet/util/runlifecycle
 k8s.io/kubernetes/pkg/kubelet/util/sliceutils
 k8s.io/kubernetes/pkg/kubelet/util/store
 k8s.io/kubernetes/pkg/kubelet/util/swap

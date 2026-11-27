@@ -42,6 +42,7 @@ import (
 	nodeutil "k8s.io/component-helpers/node/util"
 	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/pkg/features"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 	"k8s.io/kubernetes/pkg/volume"
 )
 
@@ -63,6 +64,8 @@ var (
 // nodeInfoManager contains necessary common dependencies to update node info on both
 // the Node and CSINode objects.
 type nodeInfoManager struct {
+	runCtx context.Context
+
 	nodeName        types.NodeName
 	nodeID          types.UID
 	volumeHost      volume.VolumeHost
@@ -105,11 +108,25 @@ func NewNodeInfoManager(
 	nodeName types.NodeName,
 	volumeHost volume.VolumeHost,
 	migratedPlugins map[string](func() bool)) Interface {
+	var runCtx context.Context
+	if host, ok := volumeHost.(interface{ KubeletRunContext() context.Context }); ok {
+		if ctx := host.KubeletRunContext(); ctx != nil && runlifecycle.IsRunManaged(ctx) {
+			runCtx = ctx
+		}
+	}
 	return &nodeInfoManager{
+		runCtx:          runCtx,
 		nodeName:        nodeName,
 		volumeHost:      volumeHost,
 		migratedPlugins: migratedPlugins,
 	}
+}
+
+func (nim *nodeInfoManager) runContext() context.Context {
+	if nim.runCtx != nil {
+		return nim.runCtx
+	}
+	return context.TODO()
 }
 
 // InstallCSIDriver updates the node ID annotation in the Node object and CSIDrivers field in the
@@ -169,7 +186,7 @@ func (nim *nodeInfoManager) UninstallCSIDriver(driverName string) error {
 
 func (nim *nodeInfoManager) updateNode(updateFuncs ...nodeUpdateFunc) error {
 	var updateErrs []error
-	err := wait.ExponentialBackoff(updateBackoff, func() (bool, error) {
+	err := wait.ExponentialBackoffWithContext(nim.runContext(), updateBackoff, func(context.Context) (bool, error) {
 		if err := nim.tryUpdateNode(updateFuncs...); err != nil {
 			updateErrs = append(updateErrs, err)
 			return false, nil
@@ -200,7 +217,7 @@ func (nim *nodeInfoManager) tryUpdateNode(updateFuncs ...nodeUpdateFunc) error {
 	}
 
 	nodeClient := kubeClient.CoreV1().Nodes()
-	originalNode, err := nodeClient.Get(context.TODO(), string(nim.nodeName), metav1.GetOptions{})
+	originalNode, err := nodeClient.Get(nim.runContext(), string(nim.nodeName), metav1.GetOptions{})
 	if err != nil {
 		return err
 	}
@@ -376,7 +393,7 @@ func (nim *nodeInfoManager) updateCSINode(
 	}
 
 	var updateErrs []error
-	err := wait.ExponentialBackoff(updateBackoff, func() (bool, error) {
+	err := wait.ExponentialBackoffWithContext(nim.runContext(), updateBackoff, func(context.Context) (bool, error) {
 		if err := nim.tryUpdateCSINode(csiKubeClient, driverName, driverNodeID, maxAttachLimit, topology); err != nil {
 			updateErrs = append(updateErrs, err)
 			return false, nil
@@ -399,7 +416,7 @@ func (nim *nodeInfoManager) tryUpdateCSINode(
 	nim.lock.Lock()
 	defer nim.lock.Unlock()
 
-	nodeInfo, err := csiKubeClient.StorageV1().CSINodes().Get(context.TODO(), string(nim.nodeName), metav1.GetOptions{})
+	nodeInfo, err := csiKubeClient.StorageV1().CSINodes().Get(nim.runContext(), string(nim.nodeName), metav1.GetOptions{})
 	if nodeInfo == nil || errors.IsNotFound(err) {
 		nodeInfo, err = nim.CreateCSINode()
 	}
@@ -421,7 +438,7 @@ func (nim *nodeInfoManager) InitializeCSINodeWithAnnotation() error {
 	}
 
 	var lastErr error
-	err := wait.ExponentialBackoff(updateBackoff, func() (bool, error) {
+	err := wait.ExponentialBackoffWithContext(nim.runContext(), updateBackoff, func(context.Context) (bool, error) {
 		if lastErr = nim.tryInitializeCSINodeWithAnnotation(csiKubeClient); lastErr != nil {
 			klog.V(2).Infof("Failed to publish CSINode: %v", lastErr)
 			return false, nil
@@ -439,13 +456,13 @@ func (nim *nodeInfoManager) tryInitializeCSINodeWithAnnotation(csiKubeClient cli
 	nim.lock.Lock()
 	defer nim.lock.Unlock()
 
-	node, err := csiKubeClient.CoreV1().Nodes().Get(context.TODO(), string(nim.nodeName), metav1.GetOptions{})
+	node, err := csiKubeClient.CoreV1().Nodes().Get(nim.runContext(), string(nim.nodeName), metav1.GetOptions{})
 	if err != nil {
 		return err
 	}
 	nim.nodeID = node.UID
 
-	nodeInfo, err := csiKubeClient.StorageV1().CSINodes().Get(context.TODO(), string(nim.nodeName), metav1.GetOptions{})
+	nodeInfo, err := csiKubeClient.StorageV1().CSINodes().Get(nim.runContext(), string(nim.nodeName), metav1.GetOptions{})
 	if nodeInfo == nil || errors.IsNotFound(err) {
 		// CreateCSINode will set the annotation
 		_, err = nim.CreateCSINode()
@@ -461,7 +478,7 @@ func (nim *nodeInfoManager) tryInitializeCSINodeWithAnnotation(csiKubeClient cli
 	annotationModified := setMigrationAnnotation(nim.migratedPlugins, nodeInfo)
 
 	if annotationModified {
-		_, err := csiKubeClient.StorageV1().CSINodes().Update(context.TODO(), nodeInfo, metav1.UpdateOptions{})
+		_, err := csiKubeClient.StorageV1().CSINodes().Update(nim.runContext(), nodeInfo, metav1.UpdateOptions{})
 		return err
 	}
 	return nil
@@ -532,7 +549,7 @@ func (nim *nodeInfoManager) CreateCSINode() (*storagev1.CSINode, error) {
 
 	setMigrationAnnotation(nim.migratedPlugins, nodeInfo)
 
-	return csiKubeClient.StorageV1().CSINodes().Create(context.TODO(), nodeInfo, metav1.CreateOptions{})
+	return csiKubeClient.StorageV1().CSINodes().Create(nim.runContext(), nodeInfo, metav1.CreateOptions{})
 }
 
 func (nim *nodeInfoManager) DeleteCSINode() error {
@@ -542,7 +559,7 @@ func (nim *nodeInfoManager) DeleteCSINode() error {
 		return fmt.Errorf("error getting CSI client")
 	}
 
-	return csiKubeClient.StorageV1().CSINodes().Delete(context.TODO(), string(nim.nodeName), metav1.DeleteOptions{})
+	return csiKubeClient.StorageV1().CSINodes().Delete(nim.runContext(), string(nim.nodeName), metav1.DeleteOptions{})
 }
 
 func setMigrationAnnotation(migratedPlugins map[string](func() bool), nodeInfo *storagev1.CSINode) (modified bool) {
@@ -652,7 +669,7 @@ func (nim *nodeInfoManager) installDriverToCSINode(
 	newDriverSpecs = append(newDriverSpecs, driverSpec)
 	nodeInfo.Spec.Drivers = newDriverSpecs
 
-	_, err := csiKubeClient.StorageV1().CSINodes().Update(context.TODO(), nodeInfo, metav1.UpdateOptions{})
+	_, err := csiKubeClient.StorageV1().CSINodes().Update(nim.runContext(), nodeInfo, metav1.UpdateOptions{})
 	return err
 }
 
@@ -665,7 +682,7 @@ func (nim *nodeInfoManager) uninstallDriverFromCSINode(
 	}
 
 	var updateErrs []error
-	err := wait.ExponentialBackoff(updateBackoff, func() (bool, error) {
+	err := wait.ExponentialBackoffWithContext(nim.runContext(), updateBackoff, func(context.Context) (bool, error) {
 		if err := nim.tryUninstallDriverFromCSINode(csiKubeClient, csiDriverName); err != nil {
 			updateErrs = append(updateErrs, err)
 			return false, nil
@@ -686,7 +703,7 @@ func (nim *nodeInfoManager) tryUninstallDriverFromCSINode(
 	defer nim.lock.Unlock()
 
 	nodeInfoClient := csiKubeClient.StorageV1().CSINodes()
-	nodeInfo, err := nodeInfoClient.Get(context.TODO(), string(nim.nodeName), metav1.GetOptions{})
+	nodeInfo, err := nodeInfoClient.Get(nim.runContext(), string(nim.nodeName), metav1.GetOptions{})
 	if err != nil && errors.IsNotFound(err) {
 		return nil
 	} else if err != nil {
@@ -712,7 +729,7 @@ func (nim *nodeInfoManager) tryUninstallDriverFromCSINode(
 	}
 	nodeInfo.Spec.Drivers = drivers
 
-	_, err = nodeInfoClient.Update(context.TODO(), nodeInfo, metav1.UpdateOptions{})
+	_, err = nodeInfoClient.Update(nim.runContext(), nodeInfo, metav1.UpdateOptions{})
 
 	return err // do not wrap error
 
@@ -733,7 +750,7 @@ func (nim *nodeInfoManager) UpdateCSINodeStorageHealth(driverName string, condit
 	}
 
 	var updateErrs []error
-	err := wait.ExponentialBackoff(updateBackoff, func() (bool, error) {
+	err := wait.ExponentialBackoffWithContext(nim.runContext(), updateBackoff, func(context.Context) (bool, error) {
 		if err := nim.tryUpdateCSINodeStorageHealth(csiKubeClient, driverName, conditions); err != nil {
 			updateErrs = append(updateErrs, err)
 			return false, nil
@@ -754,7 +771,7 @@ func (nim *nodeInfoManager) tryUpdateCSINodeStorageHealth(
 	nim.lock.Lock()
 	defer nim.lock.Unlock()
 
-	nodeInfo, err := csiKubeClient.StorageV1().CSINodes().Get(context.TODO(), string(nim.nodeName), metav1.GetOptions{})
+	nodeInfo, err := csiKubeClient.StorageV1().CSINodes().Get(nim.runContext(), string(nim.nodeName), metav1.GetOptions{})
 	if err != nil {
 		return err
 	}
@@ -783,7 +800,7 @@ func (nim *nodeInfoManager) tryUpdateCSINodeStorageHealth(
 		combined = append(combined, storagev1.StorageHealth{Name: driverName, HealthConditions: conditions})
 	}
 	nodeInfo.Status.StorageHealth = combined
-	_, err = csiKubeClient.StorageV1().CSINodes().UpdateStatus(context.TODO(), nodeInfo, metav1.UpdateOptions{})
+	_, err = csiKubeClient.StorageV1().CSINodes().UpdateStatus(nim.runContext(), nodeInfo, metav1.UpdateOptions{})
 	return err
 }
 

@@ -27,6 +27,7 @@ import (
 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 	corev1 "k8s.io/kubernetes/pkg/apis/core/v1"
 	"k8s.io/kubernetes/pkg/kubelet/util/manager"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -137,11 +138,19 @@ func NewCachingConfigMapManager(kubeClient clientset.Interface, getTTL manager.G
 //     referenced objects that aren't referenced from other registered pods
 //   - every GetObject() returns a value from local cache propagated via watches
 func NewWatchingConfigMapManager(kubeClient clientset.Interface, resyncInterval time.Duration) Manager {
+	return NewWatchingConfigMapManagerWithContext(context.Background(), kubeClient, resyncInterval)
+}
+
+// NewWatchingConfigMapManagerWithContext scopes watches to a managed kubelet run.
+func NewWatchingConfigMapManagerWithContext(ctx context.Context, kubeClient clientset.Interface, resyncInterval time.Duration) Manager {
+	if !runlifecycle.IsRunManaged(ctx) {
+		ctx = context.TODO()
+	}
 	listConfigMap := func(namespace string, opts metav1.ListOptions) (runtime.Object, error) {
-		return kubeClient.CoreV1().ConfigMaps(namespace).List(context.TODO(), opts)
+		return kubeClient.CoreV1().ConfigMaps(namespace).List(ctx, opts)
 	}
 	watchConfigMap := func(namespace string, opts metav1.ListOptions) (watch.Interface, error) {
-		return kubeClient.CoreV1().ConfigMaps(namespace).Watch(context.TODO(), opts)
+		return kubeClient.CoreV1().ConfigMaps(namespace).Watch(ctx, opts)
 	}
 	newConfigMap := func() runtime.Object {
 		return &v1.ConfigMap{}
@@ -157,6 +166,6 @@ func NewWatchingConfigMapManager(kubeClient clientset.Interface, resyncInterval 
 	}
 	gr := corev1.Resource("configmap")
 	return &configMapManager{
-		manager: manager.NewWatchBasedManager(listConfigMap, watchConfigMap, newConfigMap, isImmutable, listWatcherWithWatchListSemanticsWrapper, gr, resyncInterval, getConfigMapNames),
+		manager: manager.NewWatchBasedManagerWithContext(ctx, listConfigMap, watchConfigMap, newConfigMap, isImmutable, listWatcherWithWatchListSemanticsWrapper, gr, resyncInterval, getConfigMapNames),
 	}
 }

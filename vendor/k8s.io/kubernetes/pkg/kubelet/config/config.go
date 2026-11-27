@@ -153,26 +153,38 @@ func (s *podStorage) Merge(ctx context.Context, source string, update sourceUpda
 
 	// deliver update notifications
 	if len(removes.Pods) > 0 {
-		s.updates <- *removes
+		if !sendUpdate(ctx, s.updates, *removes) {
+			return ctx.Err()
+		}
 	}
 	if len(adds.Pods) > 0 {
-		s.updates <- *adds
+		if !sendUpdate(ctx, s.updates, *adds) {
+			return ctx.Err()
+		}
 	}
 	if len(updates.Pods) > 0 {
-		s.updates <- *updates
+		if !sendUpdate(ctx, s.updates, *updates) {
+			return ctx.Err()
+		}
 	}
 	if len(deletes.Pods) > 0 {
-		s.updates <- *deletes
+		if !sendUpdate(ctx, s.updates, *deletes) {
+			return ctx.Err()
+		}
 	}
 	if firstSet && len(adds.Pods) == 0 && len(updates.Pods) == 0 && len(deletes.Pods) == 0 {
 		// Send an empty update when first seeing the source and there are
 		// no ADD or UPDATE or DELETE pods from the source. This signals kubelet that
 		// the source is ready.
-		s.updates <- *adds
+		if !sendUpdate(ctx, s.updates, *adds) {
+			return ctx.Err()
+		}
 	}
 	// Only add reconcile support here, because kubelet doesn't support Snapshot update now.
 	if len(reconciles.Pods) > 0 {
-		s.updates <- *reconciles
+		if !sendUpdate(ctx, s.updates, *reconciles) {
+			return ctx.Err()
+		}
 	}
 
 	return nil

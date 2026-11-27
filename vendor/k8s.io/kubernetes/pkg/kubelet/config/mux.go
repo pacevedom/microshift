@@ -22,7 +22,22 @@ import (
 
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/klog/v2"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 )
+
+// sendUpdate prevents a producer from blocking after its managed consumer stops.
+func sendUpdate[T any](ctx context.Context, updates chan<- T, update T) bool {
+	if ctx == nil || !runlifecycle.IsRunManaged(ctx) {
+		updates <- update
+		return true
+	}
+	select {
+	case updates <- update:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
 
 type merger interface {
 	// Invoked when a change from a source is received.  May also function as an incremental
@@ -70,15 +85,29 @@ func (m *mux) ChannelWithContext(ctx context.Context, source string) chan source
 	newChannel := make(chan sourceUpdate)
 	m.sources[source] = newChannel
 
-	go wait.UntilWithContext(ctx, func(ctx context.Context) { m.listen(ctx, source, newChannel) }, 0)
+	runlifecycle.GoForRun(ctx, func() {
+		wait.UntilWithContext(ctx, func(ctx context.Context) { m.listen(ctx, source, newChannel) }, 0)
+	})
 	return newChannel
 }
 
 func (m *mux) listen(ctx context.Context, source string, listenChannel <-chan sourceUpdate) {
 	logger := klog.FromContext(ctx)
-	for update := range listenChannel {
-		if err := m.merger.Merge(ctx, source, update); err != nil {
-			logger.Info("failed merging update", "err", err)
+	var stop <-chan struct{}
+	if runlifecycle.IsRunManaged(ctx) {
+		stop = ctx.Done()
+	}
+	for {
+		select {
+		case <-stop:
+			return
+		case update, ok := <-listenChannel:
+			if !ok {
+				return
+			}
+			if err := m.merger.Merge(ctx, source, update); err != nil && ctx.Err() == nil {
+				logger.Info("failed merging update", "err", err)
+			}
 		}
 	}
 }

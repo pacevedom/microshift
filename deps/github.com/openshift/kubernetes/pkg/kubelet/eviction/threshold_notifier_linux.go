@@ -25,6 +25,7 @@ import (
 	libcontainercgroups "github.com/opencontainers/cgroups"
 	"golang.org/x/sys/unix"
 	"k8s.io/klog/v2"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 )
 
 const (
@@ -118,9 +119,15 @@ func (n *linuxCgroupNotifier) Start(ctx context.Context, eventCh chan<- struct{}
 		logger.Info("Eviction manager: error adding epoll eventfd", "err", err)
 		return
 	}
+	var runDone <-chan struct{}
+	if runlifecycle.IsRunManaged(ctx) {
+		runDone = ctx.Done()
+	}
 	buf := make([]byte, eventSize)
 	for {
 		select {
+		case <-runDone:
+			return
 		case <-n.stop:
 			return
 		default:
@@ -139,7 +146,17 @@ func (n *linuxCgroupNotifier) Start(ctx context.Context, eventCh chan<- struct{}
 			logger.Info("Eviction manager: error reading memcg events", "err", err)
 			return
 		}
-		eventCh <- struct{}{}
+		if runDone == nil {
+			eventCh <- struct{}{}
+		} else {
+			select {
+			case eventCh <- struct{}{}:
+			case <-n.stop:
+				return
+			case <-runDone:
+				return
+			}
+		}
 	}
 }
 

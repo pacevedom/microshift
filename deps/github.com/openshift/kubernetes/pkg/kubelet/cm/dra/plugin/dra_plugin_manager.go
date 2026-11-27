@@ -118,15 +118,6 @@ func (m *monitoredPlugin) HandleConn(_ context.Context, stats grpcstats.ConnStat
 	case *grpcstats.ConnBegin:
 		connected = true
 	case *grpcstats.ConnEnd:
-		// We have to ask for a reconnect, otherwise gRPC wouldn't try and
-		// thus we wouldn't be notified about a restart of the plugin.
-		//
-		// This must be done in a goroutine because gRPC deadlocks
-		// when called directly from inside HandleConn when a connection
-		// goes idle (and only then). It looks like cc.idlenessMgr.ExitIdleMode
-		// in Connect tries to lock a mutex that is already locked by
-		// the caller of HandleConn.
-		go m.conn.Connect()
 	default:
 		return
 	}
@@ -134,9 +125,18 @@ func (m *monitoredPlugin) HandleConn(_ context.Context, stats grpcstats.ConnStat
 		// Shutting down, no longer interested in connection changes...
 		return
 	}
-	logger := klog.FromContext(m.pm.backgroundCtx)
+	ctx := m.pm.backgroundCtx
+	logger := klog.FromContext(ctx)
 	m.pm.mutex.Lock()
 	defer m.pm.mutex.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
+	if !connected {
+		// gRPC wouldn't reconnect without this request. Calling Connect
+		// inside HandleConn can deadlock against gRPC's idle-mode lock.
+		m.pm.wg.Go(m.conn.Connect)
+	}
 	logger.V(2).Info("Connection changed", "driverName", m.driverName, "endpoint", m.endpoint, "connected", connected)
 	m.connected = connected
 	m.pm.sync(m.driverName)
@@ -183,28 +183,28 @@ func NewDRAPluginManager(ctx context.Context, kubeClient kubernetes.Interface, g
 	return pm
 }
 
-// Stop cancels any remaining background activities and blocks until all goroutines have stopped,
-// with one caveat: goroutines created dynamically for wiping ResourceSlices are not tracked.
-// They won't do anything because of the context cancellation.
+// Stop cancels and joins background activities and closes all plugin connections.
 func (pm *DRAPluginManager) Stop() {
-	defer pm.wg.Wait() // Must run after unlocking our mutex.
 	pm.mutex.Lock()
-	defer pm.mutex.Unlock()
+	pm.cancel(errors.New("Stop was called"))
+	store := pm.store
+	pm.store = nil
+	pm.mutex.Unlock()
+
+	// No new wipes can be scheduled after cancellation. Cancel the entire
+	// queue, including drivers whose last endpoint has been removed.
+	pm.pendingWipes.CancelAndWait()
 
 	logger := klog.FromContext(pm.backgroundCtx)
-	pm.cancel(errors.New("Stop was called"))
-
-	// Close all connections, otherwise gRPC keeps doing things in the background.
-	// Also cancel all pending wiping.
-	for driverName, plugins := range pm.store {
-		workerArg := timedworkers.NewWorkArgs(driverName, "")
-		pm.pendingWipes.CancelWork(logger, workerArg.KeyFromWorkArgs())
+	for _, plugins := range store {
 		for _, plugin := range plugins {
+			// Closing a connection can call HandleConn. Do not hold pm.mutex.
 			if err := plugin.conn.Close(); err != nil {
 				logger.Error(err, "Closing gRPC connection", "driverName", plugin.driverName, "endpoint", plugin.endpoint)
 			}
 		}
 	}
+	pm.wg.Wait()
 }
 
 // wipeResourceSlices deletes ResourceSlices of the node, optionally just for a specific driver.
@@ -362,6 +362,10 @@ func (pm *DRAPluginManager) add(driverName string, endpoint string, chosenServic
 	pm.mutex.Lock()
 	defer pm.mutex.Unlock()
 
+	if err := pm.backgroundCtx.Err(); err != nil {
+		return err
+	}
+
 	p := &DRAPlugin{
 		driverName:          driverName,
 		endpoint:            endpoint,
@@ -405,11 +409,13 @@ func (pm *DRAPluginManager) add(driverName string, endpoint string, chosenServic
 	p.conn = conn
 
 	if utilfeature.DefaultFeatureGate.Enabled(features.ResourceHealthStatus) && pm.streamHandler != nil && p.chosenHealthService != "" {
+		streamCtx, streamCancel := context.WithCancel(p.backgroundCtx)
+		p.SetHealthStream(streamCtx, streamCancel)
+
 		pm.wg.Add(1)
 		go func() {
 			defer pm.wg.Done()
-			streamCtx, streamCancel := context.WithCancel(p.backgroundCtx)
-			p.SetHealthStream(streamCtx, streamCancel)
+			defer streamCancel()
 
 			wait.UntilWithContext(streamCtx, func(ctx context.Context) {
 				logger.V(4).Info("Attempting to start WatchResources health stream")
@@ -502,8 +508,8 @@ func (pm *DRAPluginManager) remove(driverName, endpoint string) {
 // sync must be called each time the information about a plugin changes.
 // The mutex must be locked for writing.
 func (pm *DRAPluginManager) sync(driverName string) {
-	if pm.kubeClient == nil {
-		// Cannot wipe.
+	if pm.kubeClient == nil || pm.backgroundCtx.Err() != nil {
+		// Cannot wipe, or shutting down.
 		return
 	}
 	ctx := pm.backgroundCtx

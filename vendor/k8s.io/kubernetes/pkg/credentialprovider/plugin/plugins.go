@@ -18,6 +18,7 @@ package plugin
 
 import (
 	"fmt"
+	"slices"
 	"sync"
 
 	"k8s.io/apimachinery/pkg/types"
@@ -43,16 +44,35 @@ var providers = make([]provider, 0)
 var seenProviderNames = sets.NewString()
 
 func registerCredentialProviderPlugin(name string, p *pluginProvider) {
+	if err := tryRegisterCredentialProviderPlugin(name, p); err != nil {
+		panic(err.Error())
+	}
+}
+
+func tryRegisterCredentialProviderPlugin(name string, p *pluginProvider) error {
 	providersMutex.Lock()
 	defer providersMutex.Unlock()
 
 	if seenProviderNames.Has(name) {
-		panic(fmt.Sprintf("Credential provider %q was registered twice", name))
+		return fmt.Errorf("Credential provider %q was registered twice", name)
 	}
 	seenProviderNames.Insert(name)
 
 	providers = append(providers, provider{name, p})
 	klog.V(4).InfoS("Registered credential provider", "provider", name)
+	return nil
+}
+
+func unregisterCredentialProviderPlugin(name string, p *pluginProvider) {
+	providersMutex.Lock()
+	defer providersMutex.Unlock()
+	for i, entry := range providers {
+		if entry.name == name && entry.impl == p {
+			providers = slices.Delete(providers, i, i+1)
+			seenProviderNames.Delete(name)
+			return
+		}
+	}
 }
 
 type externalCredentialProviderKeyring struct {

@@ -23,6 +23,10 @@ import (
 	"errors"
 )
 
+func acquireRunLock(path string) (func(), error) {
+	return nil, errors.New("managed kubelet lock unsupported in this build")
+}
+
 func watchForLockfileContention(ctx context.Context, path string, done chan struct{}) error {
 	return errors.New("kubelet unsupported in this build")
 }

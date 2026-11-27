@@ -18,6 +18,7 @@ package config
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net/http"
 	"time"
@@ -25,6 +26,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
 	api "k8s.io/kubernetes/pkg/apis/core"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
@@ -32,6 +34,7 @@ import (
 )
 
 type sourceURL struct {
+	ctx         context.Context
 	url         string
 	header      http.Header
 	nodeName    types.NodeName
@@ -43,7 +46,17 @@ type sourceURL struct {
 
 // NewSourceURL specifies the URL where to read the Pod configuration from, then watches it for changes.
 func NewSourceURL(logger klog.Logger, url string, header http.Header, nodeName types.NodeName, period time.Duration, updates chan<- sourceUpdate) {
+	NewSourceURLWithContext(klog.NewContext(context.Background(), logger), url, header, nodeName, period, updates)
+}
+
+// NewSourceURLWithContext watches the manifest URL for the duration of a managed run.
+func NewSourceURLWithContext(ctx context.Context, url string, header http.Header, nodeName types.NodeName, period time.Duration, updates chan<- sourceUpdate) {
+	logger := klog.FromContext(ctx)
+	if !runlifecycle.IsRunManaged(ctx) {
+		ctx = context.WithoutCancel(ctx)
+	}
 	config := &sourceURL{
+		ctx:      ctx,
 		url:      url,
 		header:   header,
 		nodeName: nodeName,
@@ -54,7 +67,7 @@ func NewSourceURL(logger klog.Logger, url string, header http.Header, nodeName t
 		client: &http.Client{Timeout: 10 * time.Second},
 	}
 	logger.V(1).Info("Watching URL", "URL", url)
-	go wait.Until(func() { config.run(logger) }, period, wait.NeverStop)
+	runlifecycle.GoForRun(ctx, func() { wait.Until(func() { config.run(logger) }, period, ctx.Done()) })
 }
 
 func (s *sourceURL) run(logger klog.Logger) {
@@ -82,7 +95,11 @@ func (s *sourceURL) applyDefaults(logger klog.Logger, pod *api.Pod) error {
 }
 
 func (s *sourceURL) extractFromURL(logger klog.Logger) error {
-	req, err := http.NewRequest("GET", s.url, nil)
+	ctx := s.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	req, err := http.NewRequestWithContext(ctx, "GET", s.url, nil)
 	if err != nil {
 		return err
 	}
@@ -101,7 +118,7 @@ func (s *sourceURL) extractFromURL(logger klog.Logger) error {
 	}
 	if len(data) == 0 {
 		// Emit an update with an empty PodList to allow HTTPSource to be marked as seen
-		s.updates <- sourceUpdate{Pods: []*v1.Pod{}}
+		sendUpdate(ctx, s.updates, sourceUpdate{Pods: []*v1.Pod{}})
 		return fmt.Errorf("zero-length data received from %v", s.url)
 	}
 	// Short circuit if the data has not changed since the last time it was read.
@@ -117,7 +134,7 @@ func (s *sourceURL) extractFromURL(logger klog.Logger) error {
 			// It parsed but could not be used.
 			return singlePodErr
 		}
-		s.updates <- sourceUpdate{Pods: []*v1.Pod{pod}}
+		sendUpdate(ctx, s.updates, sourceUpdate{Pods: []*v1.Pod{pod}})
 		return nil
 	}
 
@@ -132,7 +149,7 @@ func (s *sourceURL) extractFromURL(logger klog.Logger) error {
 		for i := range podList.Items {
 			pods = append(pods, &podList.Items[i])
 		}
-		s.updates <- sourceUpdate{Pods: pods}
+		sendUpdate(ctx, s.updates, sourceUpdate{Pods: pods})
 		return nil
 	}
 

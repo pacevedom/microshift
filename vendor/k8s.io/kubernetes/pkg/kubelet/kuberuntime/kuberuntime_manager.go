@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -318,9 +317,8 @@ func NewKubeGenericRuntimeManager(
 		"apiVersion", typedVersion.RuntimeApiVersion)
 
 	if imageCredentialProviderConfigPath != "" || imageCredentialProviderBinDir != "" {
-		if err := plugin.RegisterCredentialProviderPlugins(imageCredentialProviderConfigPath, imageCredentialProviderBinDir, tokenManager.GetServiceAccountToken, getServiceAccount); err != nil {
-			logger.Error(err, "Failed to register CRI auth plugins")
-			os.Exit(1)
+		if err := plugin.RegisterCredentialProviderPluginsForRun(ctx, imageCredentialProviderConfigPath, imageCredentialProviderBinDir, tokenManager.GetServiceAccountToken, getServiceAccount); err != nil {
+			return nil, nil, fmt.Errorf("failed to register CRI auth plugins: %w", err)
 		}
 	}
 
@@ -357,7 +355,8 @@ func NewKubeGenericRuntimeManager(
 	}
 
 	nodeKeyring := credentialprovider.NewDefaultDockerKeyring()
-	kubeRuntimeManager.imagePuller = images.NewImageManager(
+	kubeRuntimeManager.imagePuller = images.NewImageManagerWithContext(
+		ctx,
 		kubecontainer.FilterEventRecorder(recorder),
 		nodeKeyring,
 		kubeRuntimeManager,

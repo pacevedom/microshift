@@ -31,6 +31,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/flowcontrol"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 )
 
 const (
@@ -50,18 +51,24 @@ func (s *sourceFile) startWatch(logger klog.Logger) {
 	backOff := flowcontrol.NewBackOff(retryPeriod, maxRetryPeriod)
 	backOffID := "watch"
 
-	go wait.Forever(func() {
-		if backOff.IsInBackOffSinceUpdate(backOffID, time.Now()) {
-			return
-		}
-
-		if err := s.doWatch(logger); err != nil {
-			logger.Error(err, "Unable to read config path", "path", s.path)
-			if _, retryable := err.(*retryableError); !retryable {
-				backOff.Next(backOffID, time.Now())
+	var stop <-chan struct{}
+	if runlifecycle.IsRunManaged(s.ctx) {
+		stop = s.ctx.Done()
+	}
+	runlifecycle.GoForRun(s.ctx, func() {
+		wait.Until(func() {
+			if backOff.IsInBackOffSinceUpdate(backOffID, time.Now()) {
+				return
 			}
-		}
-	}, retryPeriod)
+
+			if err := s.doWatch(logger); err != nil {
+				logger.Error(err, "Unable to read config path", "path", s.path)
+				if _, retryable := err.(*retryableError); !retryable {
+					backOff.Next(backOffID, time.Now())
+				}
+			}
+		}, retryPeriod, stop)
+	})
 }
 
 func (s *sourceFile) doWatch(logger klog.Logger) error {
@@ -71,7 +78,7 @@ func (s *sourceFile) doWatch(logger klog.Logger) error {
 			return err
 		}
 		// Emit an update with an empty PodList to allow FileSource to be marked as seen
-		s.updates <- sourceUpdate{Pods: []*v1.Pod{}}
+		sendUpdate(s.ctx, s.updates, sourceUpdate{Pods: []*v1.Pod{}})
 		return &retryableError{"path does not exist, ignoring"}
 	}
 
@@ -86,8 +93,14 @@ func (s *sourceFile) doWatch(logger klog.Logger) error {
 		return fmt.Errorf("unable to create inotify for path %q: %v", s.path, err)
 	}
 
+	var stop <-chan struct{}
+	if runlifecycle.IsRunManaged(s.ctx) {
+		stop = s.ctx.Done()
+	}
 	for {
 		select {
+		case <-stop:
+			return nil
 		case event := <-w.Events:
 			if err = s.produceWatchEvent(logger, &event); err != nil {
 				return fmt.Errorf("error while processing inotify event (%+v): %v", event, err)
@@ -121,7 +134,7 @@ func (s *sourceFile) produceWatchEvent(logger klog.Logger, e *fsnotify.Event) er
 		return nil
 	}
 
-	s.watchEvents <- &watchEvent{e.Name, eventType}
+	sendUpdate(s.ctx, s.watchEvents, &watchEvent{e.Name, eventType})
 	return nil
 }
 

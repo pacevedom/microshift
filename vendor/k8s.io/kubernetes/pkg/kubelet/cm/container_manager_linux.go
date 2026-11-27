@@ -67,6 +67,7 @@ import (
 	"k8s.io/kubernetes/pkg/kubelet/pluginmanager/cache"
 	"k8s.io/kubernetes/pkg/kubelet/stats/pidlimit"
 	"k8s.io/kubernetes/pkg/kubelet/status"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 	"k8s.io/kubernetes/pkg/kubelet/util/swap"
 	schedulerframework "k8s.io/kubernetes/pkg/scheduler/framework"
 	"k8s.io/kubernetes/pkg/util/oom"
@@ -324,7 +325,7 @@ func NewContainerManager(ctx context.Context, mountUtil mount.Interface, cadviso
 		if err != nil {
 			return nil, err
 		}
-		metrics.RegisterCollectors(cm.draManager.NewMetricsCollector())
+		metrics.RegisterRunCollectors(ctx, cm.draManager.NewMetricsCollector())
 	}
 	cm.kubeClient = kubeClient
 
@@ -367,7 +368,6 @@ func NewContainerManager(ctx context.Context, mountUtil mount.Interface, cadviso
 
 	// Start goroutines to fan-in updates from the various sub-managers
 	// (e.g., device manager, DRA manager) into the single updates channel.
-	var wg sync.WaitGroup
 	sources := map[string]<-chan resourceupdates.Update{}
 	if cm.deviceManager != nil {
 		sources["deviceManager"] = cm.deviceManager.Updates()
@@ -378,21 +378,35 @@ func NewContainerManager(ctx context.Context, mountUtil mount.Interface, cadviso
 		}
 	}
 
-	for name, ch := range sources {
-		wg.Add(1)
-		go func(name string, c <-chan resourceupdates.Update) {
-			defer wg.Done()
-			for v := range c {
-				logger.V(4).Info("Container Manager: forwarding resource update", "source", name, "pods", v.PodUIDs)
-				cm.resourceUpdates <- v
-			}
-		}(name, ch)
+	stopCh := wait.NeverStop
+	if runlifecycle.IsRunManaged(ctx) {
+		stopCh = ctx.Done()
 	}
-
-	go func() {
+	runlifecycle.GoForRun(ctx, func() {
+		var wg sync.WaitGroup
+		for name, ch := range sources {
+			wg.Go(func() {
+				for {
+					select {
+					case <-stopCh:
+						return
+					case v, ok := <-ch:
+						if !ok {
+							return
+						}
+						logger.V(4).Info("Container Manager: forwarding resource update", "source", name, "pods", v.PodUIDs)
+						select {
+						case <-stopCh:
+							return
+						case cm.resourceUpdates <- v:
+						}
+					}
+				}
+			})
+		}
 		wg.Wait()
 		close(cm.resourceUpdates)
-	}()
+	})
 
 	return cm, nil
 }
@@ -553,7 +567,7 @@ func (cm *containerManagerImpl) setupNode(ctx context.Context, activePods Active
 	}
 
 	// Enforce Node Allocatable (if required)
-	if err := cm.enforceNodeAllocatableCgroups(logger); err != nil {
+	if err := cm.enforceNodeAllocatableCgroups(ctx); err != nil {
 		return err
 	}
 
@@ -691,6 +705,11 @@ func (cm *containerManagerImpl) Start(ctx context.Context, node *v1.Node,
 		return err
 	}
 
+	stopCh := wait.NeverStop
+	if runlifecycle.IsRunManaged(ctx) {
+		stopCh = ctx.Done()
+	}
+
 	// Don't run a background thread if there are no ensureStateFuncs.
 	hasEnsureStateFuncs := false
 	for _, cont := range cm.systemContainers {
@@ -701,30 +720,33 @@ func (cm *containerManagerImpl) Start(ctx context.Context, node *v1.Node,
 	}
 	if hasEnsureStateFuncs {
 		// Run ensure state functions every minute.
-		go wait.Until(func() {
-			for _, cont := range cm.systemContainers {
-				if cont.ensureStateFunc != nil {
-					if err := cont.ensureStateFunc(cont.manager); err != nil {
-						logger.Info("Failed to ensure state", "containerName", cont.name, "err", err)
+		runlifecycle.GoForRun(ctx, func() {
+			wait.Until(func() {
+				for _, cont := range cm.systemContainers {
+					if cont.ensureStateFunc != nil {
+						if err := cont.ensureStateFunc(cont.manager); err != nil {
+							logger.Info("Failed to ensure state", "containerName", cont.name, "err", err)
+						}
 					}
 				}
-			}
-		}, time.Minute, wait.NeverStop)
-
+			}, time.Minute, stopCh)
+		})
 	}
 
 	if len(cm.periodicTasks) > 0 {
-		go wait.Until(func() {
-			for _, task := range cm.periodicTasks {
-				if task != nil {
-					task()
+		runlifecycle.GoForRun(ctx, func() {
+			wait.Until(func() {
+				for _, task := range cm.periodicTasks {
+					if task != nil {
+						task()
+					}
 				}
-			}
-		}, 5*time.Minute, wait.NeverStop)
+			}, 5*time.Minute, stopCh)
+		})
 	}
 
 	// Starts device manager.
-	if err := cm.deviceManager.Start(klog.FromContext(ctx), devicemanager.ActivePodsFunc(activePods), sourcesReady, containerMap.Clone(), containerRunningSet); err != nil {
+	if err := cm.deviceManager.Start(ctx, devicemanager.ActivePodsFunc(activePods), sourcesReady, containerMap.Clone(), containerRunningSet); err != nil {
 		return err
 	}
 

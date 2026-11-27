@@ -163,7 +163,12 @@ func (w *worker) run(ctx context.Context) {
 	// Let the worker wait for a random portion of tickerPeriod before probing.
 	// Do it only if the kubelet has started recently.
 	if probeTickerPeriod > time.Since(w.probeManager.start) {
-		time.Sleep(time.Duration(rand.Float64() * float64(probeTickerPeriod)))
+		timer := time.NewTimer(time.Duration(rand.Float64() * float64(probeTickerPeriod)))
+		select {
+		case <-ctx.Done():
+		case <-timer.C:
+		}
+		timer.Stop()
 	}
 
 	probeTicker := time.NewTicker(probeTickerPeriod)
@@ -184,9 +189,11 @@ func (w *worker) run(ctx context.Context) {
 	}()
 
 probeLoop:
-	for w.doProbe(ctx) {
+	for ctx.Err() == nil && w.doProbe(ctx) {
 		// Wait for next probe tick.
 		select {
+		case <-ctx.Done():
+			break probeLoop
 		case <-w.stopCh:
 			break probeLoop
 		case <-probeTicker.C:

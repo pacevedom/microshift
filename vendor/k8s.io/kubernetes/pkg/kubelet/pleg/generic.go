@@ -31,6 +31,7 @@ import (
 	"k8s.io/kubernetes/pkg/features"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
 	"k8s.io/kubernetes/pkg/kubelet/metrics"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 	"k8s.io/utils/clock"
 )
 
@@ -168,10 +169,13 @@ func (g *GenericPLEG) Start(ctx context.Context) {
 	// The RelistPeriod is set after the first relist.
 	g.globalRelistTimer = g.clock.NewTimer(0)
 
-	go func() {
+	runlifecycle.GoForRun(ctx, func() {
+		if runlifecycle.IsRunManaged(ctx) {
+			defer g.Stop()
+		}
 		for g.workerLoopIteration(ctx) {
 		}
-	}()
+	})
 }
 
 func (g *GenericPLEG) Stop() {
@@ -192,8 +196,14 @@ func (g *GenericPLEG) Stop() {
 func (g *GenericPLEG) workerLoopIteration(ctx context.Context) bool {
 	// Use non-blocking selects for prioritized selection.
 
-	// First priority: stopCh
+	var runDone <-chan struct{}
+	if runlifecycle.IsRunManaged(ctx) {
+		runDone = ctx.Done()
+	}
+	// First priority: stop
 	select {
+	case <-runDone:
+		return false
 	case <-g.stopCh:
 		return false
 	default:
@@ -210,6 +220,8 @@ func (g *GenericPLEG) workerLoopIteration(ctx context.Context) bool {
 
 	// Fallback: blocking select
 	select {
+	case <-runDone:
+		return false
 	case <-g.stopCh:
 		return false
 	case <-g.globalRelistTimer.C():

@@ -156,20 +156,26 @@ func (c *DynamicFileCAContent) RunOnce(ctx context.Context) error {
 // Run starts the controller and blocks until stopCh is closed.
 func (c *DynamicFileCAContent) Run(ctx context.Context, workers int) {
 	defer utilruntime.HandleCrashWithContext(ctx)
-	defer c.queue.ShutDown()
+	var group wait.Group
+	defer func() {
+		c.queue.ShutDown()
+		group.Wait()
+	}()
 
 	klog.InfoS("Starting controller", "name", c.name)
 	defer klog.InfoS("Shutting down controller", "name", c.name)
 
 	// doesn't matter what workers say, only start one.
-	go wait.Until(c.runWorker, time.Second, ctx.Done())
+	group.Start(func() { wait.Until(c.runWorker, time.Second, ctx.Done()) })
 
 	// start the loop that watches the CA file until stopCh is closed.
-	go wait.Until(func() {
-		if err := c.watchCAFile(ctx.Done()); err != nil {
-			klog.ErrorS(err, "Failed to watch CA file, will retry later")
-		}
-	}, time.Minute, ctx.Done())
+	group.Start(func() {
+		wait.Until(func() {
+			if err := c.watchCAFile(ctx.Done()); err != nil {
+				klog.ErrorS(err, "Failed to watch CA file, will retry later")
+			}
+		}, time.Minute, ctx.Done())
+	})
 
 	<-ctx.Done()
 }

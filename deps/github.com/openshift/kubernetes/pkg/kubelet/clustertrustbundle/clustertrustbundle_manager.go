@@ -40,6 +40,7 @@ import (
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 )
 
 const (
@@ -452,6 +453,7 @@ func (m *LazyInformerManager) ensureManagerSet(ctx context.Context) error {
 	}
 
 	m.manager = clusterTrustBundleManager
+	runlifecycle.CleanupAfterRun(m.contextWithLogger, kubeInformers.Shutdown)
 	kubeInformers.Start(m.contextWithLogger.Done())
 	m.logger.Info("Started ClusterTrustBundle informer", "apiGroup", foundGV)
 

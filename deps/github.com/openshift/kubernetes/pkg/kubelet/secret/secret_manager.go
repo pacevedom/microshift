@@ -27,6 +27,7 @@ import (
 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 	corev1 "k8s.io/kubernetes/pkg/apis/core/v1"
 	"k8s.io/kubernetes/pkg/kubelet/util/manager"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -138,11 +139,19 @@ func NewCachingSecretManager(kubeClient clientset.Interface, getTTL manager.GetO
 //     referenced objects that aren't referenced from other registered pods
 //   - every GetObject() returns a value from local cache propagated via watches
 func NewWatchingSecretManager(kubeClient clientset.Interface, resyncInterval time.Duration) Manager {
+	return NewWatchingSecretManagerWithContext(context.Background(), kubeClient, resyncInterval)
+}
+
+// NewWatchingSecretManagerWithContext scopes watches to a managed kubelet run.
+func NewWatchingSecretManagerWithContext(ctx context.Context, kubeClient clientset.Interface, resyncInterval time.Duration) Manager {
+	if !runlifecycle.IsRunManaged(ctx) {
+		ctx = context.TODO()
+	}
 	listSecret := func(namespace string, opts metav1.ListOptions) (runtime.Object, error) {
-		return kubeClient.CoreV1().Secrets(namespace).List(context.TODO(), opts)
+		return kubeClient.CoreV1().Secrets(namespace).List(ctx, opts)
 	}
 	watchSecret := func(namespace string, opts metav1.ListOptions) (watch.Interface, error) {
-		return kubeClient.CoreV1().Secrets(namespace).Watch(context.TODO(), opts)
+		return kubeClient.CoreV1().Secrets(namespace).Watch(ctx, opts)
 	}
 	newSecret := func() runtime.Object {
 		return &v1.Secret{}
@@ -158,6 +167,6 @@ func NewWatchingSecretManager(kubeClient clientset.Interface, resyncInterval tim
 	}
 	gr := corev1.Resource("secret")
 	return &secretManager{
-		manager: manager.NewWatchBasedManager(listSecret, watchSecret, newSecret, isImmutable, listWatcherWithWatchListSemanticsWrapper, gr, resyncInterval, getSecretNames),
+		manager: manager.NewWatchBasedManagerWithContext(ctx, listSecret, watchSecret, newSecret, isImmutable, listWatcherWithWatchListSemanticsWrapper, gr, resyncInterval, getSecretNames),
 	}
 }

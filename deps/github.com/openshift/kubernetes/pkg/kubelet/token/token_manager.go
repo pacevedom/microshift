@@ -34,6 +34,7 @@ import (
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 )
 
 const (
@@ -44,6 +45,14 @@ const (
 
 // NewManager returns a new token manager.
 func NewManager(c clientset.Interface) *Manager {
+	return NewManagerWithContext(context.Background(), c)
+}
+
+// NewManagerWithContext creates a token manager scoped to a managed kubelet run.
+func NewManagerWithContext(ctx context.Context, c clientset.Interface) *Manager {
+	if !runlifecycle.IsRunManaged(ctx) {
+		ctx = context.TODO()
+	}
 	// check whether the server supports token requests so we can give a more helpful error message
 	supported := false
 	once := &sync.Once{}
@@ -68,7 +77,7 @@ func NewManager(c clientset.Interface) *Manager {
 			if c == nil {
 				return nil, errors.New("cannot use TokenManager when kubelet is in standalone mode")
 			}
-			tokenRequest, err := c.CoreV1().ServiceAccounts(namespace).CreateToken(context.TODO(), name, tr, metav1.CreateOptions{})
+			tokenRequest, err := c.CoreV1().ServiceAccounts(namespace).CreateToken(ctx, name, tr, metav1.CreateOptions{})
 			if apierrors.IsNotFound(err) && !tokenRequestsSupported() {
 				return nil, fmt.Errorf("the API server does not have TokenRequest endpoints enabled")
 			}
@@ -77,7 +86,7 @@ func NewManager(c clientset.Interface) *Manager {
 		cache: make(map[string]*authenticationv1.TokenRequest),
 		clock: clock.RealClock{},
 	}
-	go wait.Forever(m.cleanup, gcPeriod)
+	runlifecycle.GoForRun(ctx, func() { wait.Until(m.cleanup, gcPeriod, ctx.Done()) })
 	return m
 }
 

@@ -37,6 +37,7 @@ import (
 	"k8s.io/kubernetes/pkg/kubelet/lifecycle"
 	"k8s.io/kubernetes/pkg/kubelet/metrics"
 	"k8s.io/kubernetes/pkg/kubelet/nodeshutdown/systemd"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 )
 
 const (
@@ -152,7 +153,19 @@ func (m *managerImpl) Start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	go func() {
+	runlifecycle.CleanupAfterRun(ctx, func() {
+		if m.dbusCon != nil {
+			if m.inhibitLock != 0 {
+				if err := m.releaseInhibitLock(); err != nil {
+					m.logger.Error(err, "Failed to release shutdown inhibitor")
+				}
+			}
+			if err := m.dbusCon.Close(); err != nil {
+				m.logger.Error(err, "Failed to close shutdown monitor")
+			}
+		}
+	})
+	runlifecycle.GoForRun(ctx, func() {
 		for {
 			if stop != nil {
 				select {
@@ -175,7 +188,7 @@ func (m *managerImpl) Start(ctx context.Context) error {
 				m.logger.Error(err, "Unable to watch the node for shutdown events")
 			}
 		}
-	}()
+	})
 
 	m.setMetrics()
 	return nil
@@ -266,7 +279,7 @@ func (m *managerImpl) start(ctx context.Context) (chan struct{}, error) {
 
 	events, err := m.dbusCon.MonitorShutdown(m.logger)
 	if err != nil {
-		releaseErr := m.dbusCon.ReleaseInhibitLock(m.inhibitLock)
+		releaseErr := m.releaseInhibitLock()
 		if releaseErr != nil {
 			return nil, fmt.Errorf("failed releasing inhibitLock: %v and failed monitoring shutdown: %v", releaseErr, err)
 		}
@@ -275,7 +288,7 @@ func (m *managerImpl) start(ctx context.Context) (chan struct{}, error) {
 
 	startSucceeded = true
 	stop := make(chan struct{})
-	go func() {
+	runlifecycle.GoForRun(ctx, func() {
 		// Monitor for shutdown events. This follows the logind Inhibit Delay pattern described on https://www.freedesktop.org/wiki/Software/systemd/inhibit/
 		// 1. When shutdown manager starts, an inhibit lock is taken.
 		// 2. When shutdown(true) event is received, process the shutdown and release the inhibit lock.
@@ -313,7 +326,7 @@ func (m *managerImpl) start(ctx context.Context) (chan struct{}, error) {
 				if isShuttingDown {
 					// Update node status and ready condition
 					nodeStatusCtx := klog.NewContext(ctx, m.logger)
-					go m.syncNodeStatus(nodeStatusCtx)
+					runlifecycle.GoForRun(ctx, func() { m.syncNodeStatus(nodeStatusCtx) })
 
 					if err := m.processShutdownEvent(ctx); err != nil {
 						m.logger.Error(err, "Shutdown manager failed to process shutdown event")
@@ -323,8 +336,17 @@ func (m *managerImpl) start(ctx context.Context) (chan struct{}, error) {
 				}
 			}
 		}
-	}()
+	})
 	return stop, nil
+}
+
+func (m *managerImpl) releaseInhibitLock() error {
+	lock := m.inhibitLock
+	m.inhibitLock = 0
+	if lock == 0 {
+		return nil
+	}
+	return m.dbusCon.ReleaseInhibitLock(lock)
 }
 
 func (m *managerImpl) acquireInhibitLock() error {
@@ -333,7 +355,7 @@ func (m *managerImpl) acquireInhibitLock() error {
 		return err
 	}
 	if m.inhibitLock != 0 {
-		m.dbusCon.ReleaseInhibitLock(m.inhibitLock)
+		m.releaseInhibitLock()
 	}
 	m.inhibitLock = lock
 	return nil
@@ -355,7 +377,7 @@ func (m *managerImpl) processShutdownEvent(ctx context.Context) error {
 	activePods := m.getPods()
 
 	defer func() {
-		m.dbusCon.ReleaseInhibitLock(m.inhibitLock)
+		m.releaseInhibitLock()
 		m.logger.V(1).Info("Shutdown manager completed processing shutdown event, node will shutdown shortly")
 	}()
 

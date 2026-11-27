@@ -27,10 +27,13 @@ import (
 	"net/http/pprof"
 	"net/url"
 	"os"
+	"path/filepath"
 	"reflect"
 	goruntime "runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -101,6 +104,7 @@ import (
 	servermetrics "k8s.io/kubernetes/pkg/kubelet/server/metrics"
 	"k8s.io/kubernetes/pkg/kubelet/server/stats"
 	"k8s.io/kubernetes/pkg/kubelet/util/format"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 )
 
 func init() {
@@ -206,17 +210,21 @@ func ListenAndServeKubeletServer(
 		MaxHeaderBytes: 1 << 20,
 	}
 
-	if tlsConfig != nil {
-		s.TLSConfig = tlsConfig
-		if err := s.ListenAndServeTLS("", ""); err != nil {
-			logger.Error(err, "Failed to listen and serve")
-			os.Exit(1)
-		}
+	s.TLSConfig = tlsConfig
+	if runlifecycle.IsRunManaged(ctx) {
+		serveHTTPForRun(ctx, s)
+		return
+	}
 
+	var err error
+	if tlsConfig != nil {
+		err = s.ListenAndServeTLS("", "")
+	} else {
 		// support a hollow node with plain HTTP
-	} else if err := s.ListenAndServe(); err != nil {
-		logger.Error(err, "Failed to listen and serve")
-		os.Exit(1)
+		err = s.ListenAndServe()
+	}
+	if err != nil {
+		serveFailed(ctx, err, "kubelet server", s.Addr)
 	}
 }
 
@@ -244,19 +252,212 @@ func ListenAndServeKubeletReadOnlyServer(
 		MaxHeaderBytes: 1 << 20,
 	}
 
-	if err := server.ListenAndServe(); err != nil {
-		logger.Error(err, "Failed to listen and serve")
-		os.Exit(1)
+	if runlifecycle.IsRunManaged(ctx) {
+		serveHTTPForRun(ctx, server)
+		return
 	}
+	if err := server.ListenAndServe(); err != nil {
+		serveFailed(ctx, err, "kubelet read-only server", server.Addr)
+	}
+}
+
+// ListenAndServeHealthzForRun blocks until the embedded kubelet's health listener stops.
+func ListenAndServeHealthzForRun(ctx context.Context, addr string, handler http.Handler) {
+	serveHTTPForRun(ctx, &http.Server{Addr: addr, Handler: handler})
+}
+
+func serveFailed(ctx context.Context, err error, name, addr string) {
+	if runlifecycle.FailRun(ctx, fmt.Errorf("%s (%s): %w", name, addr, err)) {
+		return
+	}
+	klog.FromContext(ctx).Error(err, "Failed to listen and serve", "server", name, "address", addr)
+	os.Exit(1)
+}
+
+// The listener owns the underlying connections, including any connections taken
+// over by an exec, attach, or port-forward handler via http.Hijacker.
+type runHTTPListener struct {
+	net.Listener
+	conns sync.Map
+}
+
+type runHTTPConn struct {
+	net.Conn
+	listener *runHTTPListener
+}
+
+func (l *runHTTPListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	c := &runHTTPConn{Conn: conn, listener: l}
+	l.conns.Store(c, struct{}{})
+	return c, nil
+}
+
+func (c *runHTTPConn) Close() error {
+	err := c.Conn.Close()
+	c.listener.conns.Delete(c)
+	return err
+}
+
+func serveHTTPForRun(ctx context.Context, srv *http.Server) {
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", srv.Addr)
+	if err != nil {
+		if ctx.Err() == nil {
+			serveFailed(ctx, err, "kubelet HTTP server", srv.Addr)
+		}
+		return
+	}
+	// ServeTLS can return before taking ownership of the listener.
+	defer listener.Close()
+	l := &runHTTPListener{Listener: listener}
+	srv.BaseContext = func(net.Listener) context.Context { return ctx }
+
+	// Close interrupts network I/O but does not wait for handlers. Keep run
+	// resources alive until every request that reached the kubelet has returned.
+	handler := srv.Handler
+	var handlers sync.RWMutex
+	stopped := false
+	srv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handlers.RLock()
+		defer handlers.RUnlock()
+		if stopped || r.Context().Err() != nil {
+			return
+		}
+		handler.ServeHTTP(w, r)
+	})
+	closed := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(closed)
+		srv.Close()
+	})
+	if srv.TLSConfig != nil {
+		err = srv.ServeTLS(l, "", "")
+	} else {
+		err = srv.Serve(l)
+	}
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
+		serveFailed(ctx, err, "kubelet HTTP server", srv.Addr)
+	}
+	if stop() {
+		srv.Close()
+	} else {
+		<-closed
+	}
+	l.conns.Range(func(key, _ any) bool {
+		key.(*runHTTPConn).Close()
+		return true
+	})
+	handlers.Lock()
+	stopped = true
+	handlers.Unlock()
+}
+
+func serveGRPCForRun(ctx context.Context, srv *grpc.Server, name, endpoint string) {
+	l, removeSocket, err := listenLocalForRun(ctx, endpoint)
+	if err != nil {
+		if ctx.Err() == nil {
+			serveFailed(ctx, err, name, endpoint)
+		}
+		return
+	}
+	defer removeSocket()
+	defer l.Close()
+
+	stopped := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(stopped)
+		srv.Stop()
+	})
+	klog.FromContext(ctx).Info("Starting to serve kubelet API", "server", name, "endpoint", endpoint)
+	if err := srv.Serve(l); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+		serveFailed(ctx, err, name, endpoint)
+	}
+	if stop() {
+		srv.Stop()
+	} else {
+		<-stopped
+	}
+}
+
+// Listen directly on the final path so a live listener is not silently replaced
+// and a failed bind does not leave a temporary listener behind.
+func listenLocalForRun(ctx context.Context, endpoint string) (net.Listener, func(), error) {
+	address, err := url.Parse(endpoint)
+	if err != nil {
+		return nil, nil, err
+	}
+	if address.Scheme != "unix" || address.Path == "" {
+		return nil, nil, fmt.Errorf("expected a Unix socket endpoint")
+	}
+	path := address.Path
+	if err := os.MkdirAll(filepath.Dir(path), 0750); err != nil {
+		return nil, nil, err
+	}
+	listen := net.ListenConfig{}
+	l, err := listen.Listen(ctx, "unix", path)
+	if errors.Is(err, syscall.EADDRINUSE) {
+		// A crash may have left an orphaned socket. Refuse to remove a
+		// non-socket, an active socket, or one replaced since the probe.
+		inode, statErr := os.Lstat(path)
+		if statErr == nil && inode.Mode()&os.ModeSocket != 0 {
+			conn, dialErr := (&net.Dialer{}).DialContext(ctx, "unix", path)
+			if dialErr == nil {
+				conn.Close()
+			} else if errors.Is(dialErr, syscall.ECONNREFUSED) {
+				current, statErr := os.Lstat(path)
+				if statErr == nil && os.SameFile(inode, current) {
+					if removeErr := os.Remove(path); removeErr != nil {
+						return nil, nil, removeErr
+					}
+					l, err = listen.Listen(ctx, "unix", path)
+				}
+			}
+		}
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	inode, err := os.Lstat(path)
+	if err != nil {
+		l.Close()
+		return nil, nil, err
+	}
+	l.(*net.UnixListener).SetUnlinkOnClose(false)
+	return l, func() {
+		if current, err := os.Lstat(path); err == nil && os.SameFile(inode, current) {
+			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				klog.FromContext(ctx).Error(err, "Failed to remove kubelet socket", "path", path)
+			}
+		}
+	}, nil
+}
+
+func newMetricsRegistry(ctx context.Context) compbasemetrics.KubeRegistry {
+	if runlifecycle.IsRunManaged(ctx) {
+		return compbasemetrics.NewKubeRegistryForRun()
+	}
+	return compbasemetrics.NewKubeRegistry()
 }
 
 // ListenAndServePodResources initializes a gRPC server to serve the PodResources service
 func ListenAndServePodResources(ctx context.Context, endpoint string, providers podresources.PodResourcesProviders) {
 	logger := klog.FromContext(ctx)
-	server := grpc.NewServer(apisgrpc.WithRateLimiter(ctx, "podresources", podresources.DefaultQPS, podresources.DefaultBurstTokens))
+	opts := []grpc.ServerOption{apisgrpc.WithRateLimiter(ctx, "podresources", podresources.DefaultQPS, podresources.DefaultBurstTokens)}
+	if runlifecycle.IsRunManaged(ctx) {
+		opts = append(opts, grpc.WaitForHandlers(true))
+	}
+	server := grpc.NewServer(opts...)
 
 	podresourcesapiv1alpha1.RegisterPodResourcesListerServer(server, podresources.NewV1alpha1PodResourcesServer(providers))
 	podresourcesapi.RegisterPodResourcesListerServer(server, podresources.NewV1PodResourcesServer(ctx, providers))
+
+	if runlifecycle.IsRunManaged(ctx) {
+		serveGRPCForRun(ctx, server, "podresources API", endpoint)
+		return
+	}
 
 	l, err := util.CreateListener(endpoint)
 	if err != nil {
@@ -274,15 +475,24 @@ func ListenAndServePodResources(ctx context.Context, endpoint string, providers 
 // ListenAndServePodsServer initializes an HTTP server to serve the Pod API.
 func ListenAndServePodsServer(ctx context.Context, endpoint string, srv podsv1alpha1.PodsServer) {
 	logger := klog.FromContext(ctx)
-	server := grpc.NewServer(
+	opts := []grpc.ServerOption{
 		grpc.ChainUnaryInterceptor(
 			apisgrpc.LimiterUnaryServerInterceptor(rate.NewLimiter(rate.Limit(pods.DefaultQPS), int(pods.DefaultBurstTokens))),
 			pods.MetricsUnaryServerInterceptor,
 		),
 		grpc.StreamInterceptor(pods.MetricsStreamServerInterceptor),
-	)
+	}
+	if runlifecycle.IsRunManaged(ctx) {
+		opts = append(opts, grpc.WaitForHandlers(true))
+	}
+	server := grpc.NewServer(opts...)
 
 	podsv1alpha1.RegisterPodsServer(server, srv)
+
+	if runlifecycle.IsRunManaged(ctx) {
+		serveGRPCForRun(ctx, server, "pods API", endpoint)
+		return
+	}
 
 	l, err := util.CreateListener(endpoint)
 	if err != nil {
@@ -531,10 +741,14 @@ func (s *Server) InstallAuthNotRequiredHandlers(ctx context.Context) {
 	}
 
 	// cAdvisor metrics are exposed under the secured handler as well
-	r := compbasemetrics.NewKubeRegistry()
+	r := newMetricsRegistry(ctx)
 	r.RawMustRegister(metrics.NewPrometheusMachineCollector(prometheusHostAdapter{s.host}, includedMetrics))
 	if utilfeature.DefaultFeatureGate.Enabled(features.PodAndContainerStatsFromCRI) {
-		r.CustomRegister(collectors.NewCRIMetricsCollector(context.TODO(), s.host.ListPodSandboxMetrics, s.host.ListMetricDescriptors))
+		collectorCtx := context.TODO()
+		if runlifecycle.IsRunManaged(ctx) {
+			collectorCtx = ctx
+		}
+		r.CustomRegister(collectors.NewCRIMetricsCollector(collectorCtx, s.host.ListPodSandboxMetrics, s.host.ListMetricDescriptors))
 		servermetrics.SetMetricsProvider(servermetrics.CRIMetricsProvider)
 	} else {
 		cadvisorOpts := cadvisorapi.RequestOptions{
@@ -550,7 +764,7 @@ func (s *Server) InstallAuthNotRequiredHandlers(ctx context.Context) {
 	)
 
 	s.addMetricsBucketMatcher("metrics/resource")
-	resourceRegistry := compbasemetrics.NewKubeRegistry()
+	resourceRegistry := newMetricsRegistry(ctx)
 	resourceRegistry.CustomMustRegister(collectors.NewResourceMetricsCollector(s.resourceAnalyzer))
 	s.restfulCont.Handle(resourceMetricsPath,
 		compbasemetrics.HandlerFor(resourceRegistry, compbasemetrics.HandlerOpts{ErrorHandling: compbasemetrics.ContinueOnError}),
@@ -559,7 +773,7 @@ func (s *Server) InstallAuthNotRequiredHandlers(ctx context.Context) {
 	// prober metrics are exposed under a different endpoint
 
 	s.addMetricsBucketMatcher("metrics/probes")
-	p := compbasemetrics.NewKubeRegistry()
+	p := newMetricsRegistry(ctx)
 	_ = compbasemetrics.RegisterProcessStartTime(p.Register)
 	p.MustRegister(prober.ProberResults)
 	p.MustRegister(prober.ProberDuration)

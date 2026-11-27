@@ -57,7 +57,16 @@ type OperationExecutor interface {
 // NewOperationExecutor returns a new instance of OperationExecutor.
 func NewOperationExecutor(
 	operationGenerator OperationGenerator) OperationExecutor {
+	return newOperationExecutor(operationGenerator)
+}
 
+// NewOperationExecutorWithWait returns a function that joins pending operations after scheduling stops.
+func NewOperationExecutorWithWait(operationGenerator OperationGenerator) (OperationExecutor, func()) {
+	oe := newOperationExecutor(operationGenerator)
+	return oe, oe.pendingOperations.WaitForCompletion
+}
+
+func newOperationExecutor(operationGenerator OperationGenerator) *operationExecutor {
 	return &operationExecutor{
 		pendingOperations:  goroutinemap.NewGoRoutineMap(true /* exponentialBackOffOnError */),
 		operationGenerator: operationGenerator,

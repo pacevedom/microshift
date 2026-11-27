@@ -238,7 +238,11 @@ func (c *DynamicServingCertificateController) RunOnce() error {
 // Run starts the kube-apiserver and blocks until stopCh is closed.
 func (c *DynamicServingCertificateController) Run(workers int, stopCh <-chan struct{}) {
 	defer utilruntime.HandleCrash()
-	defer c.queue.ShutDown()
+	var group wait.Group
+	defer func() {
+		c.queue.ShutDown()
+		group.Wait()
+	}()
 
 	klog.InfoS("Starting DynamicServingCertificateController")
 	defer klog.InfoS("Shutting down DynamicServingCertificateController")
@@ -247,12 +251,12 @@ func (c *DynamicServingCertificateController) Run(workers int, stopCh <-chan str
 	_ = c.RunOnce()
 
 	// doesn't matter what workers say, only start one.
-	go wait.Until(c.runWorker, time.Second, stopCh)
+	group.Start(func() { wait.Until(c.runWorker, time.Second, stopCh) })
 
 	// start timer that rechecks every minute, just in case.  this also serves to prime the controller quickly.
-	go wait.Until(func() {
-		c.Enqueue()
-	}, 1*time.Minute, stopCh)
+	group.Start(func() {
+		wait.Until(c.Enqueue, time.Minute, stopCh)
+	})
 
 	<-stopCh
 }

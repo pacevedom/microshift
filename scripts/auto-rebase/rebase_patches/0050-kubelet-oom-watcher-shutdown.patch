@@ -1,0 +1,136 @@
+diff --git a/deps/github.com/openshift/kubernetes/third_party/forked/go-kmsg-parser/kmsgparser/kmsgparser_linux.go b/deps/github.com/openshift/kubernetes/third_party/forked/go-kmsg-parser/kmsgparser/kmsgparser_linux.go
+--- a/deps/github.com/openshift/kubernetes/third_party/forked/go-kmsg-parser/kmsgparser/kmsgparser_linux.go
++++ b/deps/github.com/openshift/kubernetes/third_party/forked/go-kmsg-parser/kmsgparser/kmsgparser_linux.go
+@@ -67,13 +67,15 @@
+ 
+ // NewParser constructs a new parser with the given Options.
+ func NewParser(opts ...Option) (Parser, error) {
+-	f, err := os.Open("/dev/kmsg")
++	// Let Go poll /dev/kmsg so a concurrent Close interrupts an idle Read.
++	f, err := os.OpenFile("/dev/kmsg", os.O_RDONLY|syscall.O_NONBLOCK, 0)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 
+ 	bootTime, err := getBootTime()
+ 	if err != nil {
++		_ = f.Close()
+ 		return nil, err
+ 	}
+ 	p := &parser{
+diff --git a/deps/github.com/openshift/kubernetes/third_party/forked/cadvisor/oomparser/oomparser_linux.go b/deps/github.com/openshift/kubernetes/third_party/forked/cadvisor/oomparser/oomparser_linux.go
+--- a/deps/github.com/openshift/kubernetes/third_party/forked/cadvisor/oomparser/oomparser_linux.go
++++ b/deps/github.com/openshift/kubernetes/third_party/forked/cadvisor/oomparser/oomparser_linux.go
+@@ -121,20 +121,39 @@
+ 	return &OomParser{parser: parser}, nil
+ }
+ 
++// Close releases the kernel log reader, including when streaming never started.
++func (p *OomParser) Close() error {
++	return p.parser.Close()
++}
++
+ // StreamOoms writes an OomInstance to outStream for every OOM event found in the
+ // kernel log. It blocks and should be called from a goroutine.
+ func (p *OomParser) StreamOoms(ctx context.Context, outStream chan<- *OomInstance) {
+ 	logger := klog.FromContext(ctx)
+ 	kmsgEntries := make(chan kmsgparser.Message, 32)
++	parserDone := make(chan struct{})
++	closed := make(chan struct{})
++	stopClose := context.AfterFunc(ctx, func() {
++		_ = p.Close()
++		close(closed)
++	})
++	defer func() {
++		if !stopClose() {
++			<-closed
++		}
++		<-parserDone
++	}()
+ 	go func() {
+-		defer func() { _ = p.parser.Close() }()
++		defer close(parserDone)
++		defer func() { _ = p.Close() }()
+ 		if err := p.parser.Parse(kmsgEntries); err != nil {
+ 			logger.Error(err, "Exiting kmsg parse; OOM events will not be reported")
+ 		}
+ 	}()
+ 
+ 	for msg := range kmsgEntries {
+-		if !checkIfStartOfOomMessages(msg.Message) {
++		// Drain pending messages so Parse can return after Close.
++		if ctx.Err() != nil || !checkIfStartOfOomMessages(msg.Message) {
+ 			continue
+ 		}
+ 		oom := &OomInstance{
+@@ -158,7 +177,12 @@
+ 				break
+ 			}
+ 		}
+-		outStream <- oom
++		select {
++		case outStream <- oom:
++		case <-ctx.Done():
++		}
++	}
++	if ctx.Err() == nil {
++		logger.Error(nil, "Stopped receiving OOM notifications; OOM events will not be reported")
+ 	}
+-	logger.Error(nil, "Stopped receiving OOM notifications; OOM events will not be reported")
+ }
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/oom/oom_watcher_linux.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/oom/oom_watcher_linux.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/oom/oom_watcher_linux.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/oom/oom_watcher_linux.go
+@@ -21,11 +21,13 @@
+ import (
+ 	"context"
+ 	"fmt"
++	"io"
+ 
+ 	v1 "k8s.io/api/core/v1"
+ 	"k8s.io/apimachinery/pkg/util/runtime"
+ 	"k8s.io/client-go/tools/record"
+ 	"k8s.io/klog/v2"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ 	"k8s.io/kubernetes/third_party/forked/cadvisor/oomparser"
+ )
+ 
+@@ -69,12 +71,22 @@
+ 	recordEventContainerName = "/"
+ )
+ 
++// Close releases the kernel log reader if kubelet never reached Start.
++func (ow *realWatcher) Close() error {
++	if source, ok := ow.oomStreamer.(io.Closer); ok {
++		return source.Close()
++	}
++	return nil
++}
++
+ // Start watches for system oom's and records an event for every system oom encountered.
+ func (ow *realWatcher) Start(ctx context.Context, ref *v1.ObjectReference) error {
+-	outStream := make(chan *oomparser.OomInstance, 10)
+-	go ow.oomStreamer.StreamOoms(ctx, outStream)
+-
+-	go func() {
++	runlifecycle.GoForRun(ctx, func() {
++		outStream := make(chan *oomparser.OomInstance, 10)
++		go func() {
++			defer close(outStream)
++			ow.oomStreamer.StreamOoms(ctx, outStream)
++		}()
+ 		logger := klog.FromContext(ctx)
+ 		defer runtime.HandleCrashWithContext(ctx)
+ 
+@@ -92,7 +104,9 @@
+ 				ow.recorder.WithLogger(logger).Eventf(ref, v1.EventTypeWarning, systemOOMEvent, "%s", eventMsg)
+ 			}
+ 		}
+-		logger.Error(nil, "Unexpectedly stopped receiving OOM notifications")
+-	}()
++		if ctx.Err() == nil {
++			logger.Error(nil, "Unexpectedly stopped receiving OOM notifications")
++		}
++	})
+ 	return nil
+ }

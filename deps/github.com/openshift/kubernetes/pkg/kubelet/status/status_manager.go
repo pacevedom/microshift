@@ -44,6 +44,7 @@ import (
 	"k8s.io/kubernetes/pkg/kubelet/metrics"
 	kubetypes "k8s.io/kubernetes/pkg/kubelet/types"
 	kubeutil "k8s.io/kubernetes/pkg/kubelet/util"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 	statusutil "k8s.io/kubernetes/pkg/util/pod"
 	volumeutil "k8s.io/kubernetes/pkg/volume/util"
 )
@@ -282,22 +283,29 @@ func (m *manager) Start(ctx context.Context) {
 
 	logger.Info("Starting to sync pod status with apiserver")
 
-	//nolint:staticcheck // SA1015 Ticker can leak since this is only called once and doesn't handle termination.
-	syncTicker := time.NewTicker(syncPeriod).C
-
+	var stop <-chan struct{}
+	if runlifecycle.IsRunManaged(ctx) {
+		stop = ctx.Done()
+	}
 	// syncPod and syncBatch share the same go routine to avoid sync races.
-	go wait.Forever(func() {
-		for {
-			select {
-			case <-m.podStatusChannel:
-				logger.V(4).Info("Syncing updated statuses")
-				m.syncBatch(ctx, false)
-			case <-syncTicker:
-				logger.V(4).Info("Syncing all statuses")
-				m.syncBatch(ctx, true)
+	runlifecycle.GoForRun(ctx, func() {
+		syncTicker := time.NewTicker(syncPeriod)
+		defer syncTicker.Stop()
+		wait.Until(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				case <-m.podStatusChannel:
+					logger.V(4).Info("Syncing updated statuses")
+					m.syncBatch(ctx, false)
+				case <-syncTicker.C:
+					logger.V(4).Info("Syncing all statuses")
+					m.syncBatch(ctx, true)
+				}
 			}
-		}
-	}, 0)
+		}, 0, stop)
+	})
 }
 
 func (m *manager) AddPodUpdateNotifier(notifier PodUpdateNotifier) {

@@ -49,6 +49,11 @@ func (m *Manager) Start(stopCh <-chan struct{}) {
 	m.informerFactory.Start(stopCh)
 }
 
+// Shutdown waits for the informer started by Start to stop.
+func (m *Manager) Shutdown() {
+	m.informerFactory.Shutdown()
+}
+
 // WaitForCacheSync exposes the WaitForCacheSync method on the informer factory for testing
 // purposes.
 func (m *Manager) WaitForCacheSync(stopCh <-chan struct{}) {

@@ -856,6 +856,7 @@ func TestVolumeAttachLimitExceededCleanup(t *testing.T) {
 
 	kl.workQueue = queue.NewBasicWorkQueue(clock.RealClock{})
 	kl.podWorkers = newPodWorkers(
+		context.Background(),
 		kl, kl.recorder, kl.workQueue,
 		kl.resyncInterval, backOffPeriod,
 		kl.podCache, kl.allocationManager,

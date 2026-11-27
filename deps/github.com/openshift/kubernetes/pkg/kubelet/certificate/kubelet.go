@@ -41,6 +41,7 @@ import (
 	"k8s.io/kubernetes/pkg/features"
 	kubeletconfig "k8s.io/kubernetes/pkg/kubelet/apis/config"
 	"k8s.io/kubernetes/pkg/kubelet/metrics"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 	netutils "k8s.io/utils/net"
 )
 
@@ -73,6 +74,11 @@ func newGetTemplateFn(nodeName types.NodeName, getAddresses func() []v1.NodeAddr
 // NewKubeletServerCertificateManager creates a certificate manager for the kubelet when retrieving a server certificate
 // or returns an error.
 func NewKubeletServerCertificateManager(kubeClient clientset.Interface, kubeCfg *kubeletconfig.KubeletConfiguration, nodeName types.NodeName, getAddresses func() []v1.NodeAddress, certDirectory string) (certificate.Manager, error) {
+	return NewKubeletServerCertificateManagerWithContext(context.Background(), kubeClient, kubeCfg, nodeName, getAddresses, certDirectory)
+}
+
+// NewKubeletServerCertificateManagerWithContext provides a serving certificate manager scoped to a managed kubelet run.
+func NewKubeletServerCertificateManagerWithContext(ctx context.Context, kubeClient clientset.Interface, kubeCfg *kubeletconfig.KubeletConfiguration, nodeName types.NodeName, getAddresses func() []v1.NodeAddress, certDirectory string) (certificate.Manager, error) {
 	var clientsetFn certificate.ClientsetFunc
 	if kubeClient != nil {
 		clientsetFn = func(current *tls.Certificate) (clientset.Interface, error) {
@@ -96,7 +102,13 @@ func NewKubeletServerCertificateManager(kubeClient clientset.Interface, kubeCfg 
 			StabilityLevel: compbasemetrics.ALPHA,
 		},
 	)
-	legacyregistry.MustRegister(certificateRenewFailure)
+	if runlifecycle.IsRunManaged(ctx) {
+		if err := registerCertificateMetric(ctx, certificateRenewFailure); err != nil {
+			return nil, err
+		}
+	} else {
+		legacyregistry.MustRegister(certificateRenewFailure)
+	}
 
 	certificateRotationAge := compbasemetrics.NewHistogram(
 		&compbasemetrics.HistogramOpts{
@@ -118,7 +130,13 @@ func NewKubeletServerCertificateManager(kubeClient clientset.Interface, kubeCfg 
 			StabilityLevel: compbasemetrics.ALPHA,
 		},
 	)
-	legacyregistry.MustRegister(certificateRotationAge)
+	if runlifecycle.IsRunManaged(ctx) {
+		if err := registerCertificateMetric(ctx, certificateRotationAge); err != nil {
+			return nil, err
+		}
+	} else {
+		legacyregistry.MustRegister(certificateRotationAge)
+	}
 
 	getTemplate := newGetTemplateFn(nodeName, getAddresses)
 
@@ -134,7 +152,7 @@ func NewKubeletServerCertificateManager(kubeClient clientset.Interface, kubeCfg 
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize server certificate manager: %v", err)
 	}
-	legacyregistry.RawMustRegister(compbasemetrics.NewGaugeFunc(
+	ttlGauge := compbasemetrics.NewGaugeFunc(
 		&compbasemetrics.GaugeOpts{
 			Subsystem: metrics.KubeletSubsystem,
 			Name:      "certificate_manager_server_ttl_seconds",
@@ -151,8 +169,30 @@ func NewKubeletServerCertificateManager(kubeClient clientset.Interface, kubeCfg 
 			}
 			return math.Inf(1)
 		},
-	))
+	)
+	if runlifecycle.IsRunManaged(ctx) {
+		cleanup, err := legacyregistry.RawRegisterForRun(ttlGauge)
+		if err != nil {
+			return nil, fmt.Errorf("register serving certificate TTL metric: %w", err)
+		}
+		if cleanup != nil {
+			runlifecycle.CleanupAfterRun(ctx, cleanup)
+		}
+	} else {
+		legacyregistry.RawMustRegister(ttlGauge)
+	}
 	return m, nil
+}
+
+func registerCertificateMetric(ctx context.Context, metric compbasemetrics.Registerable) error {
+	cleanup, err := legacyregistry.RegisterForRun(metric)
+	if err != nil {
+		return fmt.Errorf("register certificate metric: %w", err)
+	}
+	if cleanup != nil {
+		runlifecycle.CleanupAfterRun(ctx, cleanup)
+	}
+	return nil
 }
 
 func addressesToHostnamesAndIPs(addresses []v1.NodeAddress) (dnsNames []string, ips []net.IP) {
@@ -205,6 +245,20 @@ func NewKubeletClientCertificateManager(
 	keyFile string,
 	clientsetFn certificate.ClientsetFunc,
 ) (certificate.Manager, error) {
+	return NewKubeletClientCertificateManagerWithContext(context.Background(), certDirectory, nodeName, bootstrapCertData, bootstrapKeyData, certFile, keyFile, clientsetFn)
+}
+
+// NewKubeletClientCertificateManagerWithContext scopes metrics to a managed kubelet run.
+func NewKubeletClientCertificateManagerWithContext(
+	ctx context.Context,
+	certDirectory string,
+	nodeName types.NodeName,
+	bootstrapCertData []byte,
+	bootstrapKeyData []byte,
+	certFile string,
+	keyFile string,
+	clientsetFn certificate.ClientsetFunc,
+) (certificate.Manager, error) {
 
 	certificateStore, err := certificate.NewFileStore(
 		"kubelet-client",
@@ -224,7 +278,13 @@ func NewKubeletClientCertificateManager(
 			StabilityLevel: compbasemetrics.ALPHA,
 		},
 	)
-	legacyregistry.Register(certificateRenewFailure)
+	if runlifecycle.IsRunManaged(ctx) {
+		if err := registerCertificateMetric(ctx, certificateRenewFailure); err != nil {
+			return nil, err
+		}
+	} else {
+		legacyregistry.Register(certificateRenewFailure)
+	}
 
 	m, err := certificate.NewManager(&certificate.Config{
 		ClientsetFn: clientsetFn,
@@ -274,6 +334,7 @@ func NewKubeletServerCertificateDynamicFileManager(certFile, keyFile string) (ce
 // kubeletServerCertificateDynamicFileManager uses a dynamic CertKeyContentProvider based on cert and key files.
 type kubeletServerCertificateDynamicFileManager struct {
 	cancelFn                  context.CancelFunc
+	done                      chan struct{}
 	certFile                  string
 	keyFile                   string
 	dynamicCertificateContent *dynamiccertificates.DynamicCertKeyPairContent
@@ -306,13 +367,25 @@ func (m *kubeletServerCertificateDynamicFileManager) Start() {
 	// Use context.TODO() because we currently do not have a proper context to pass in.
 	// This should be replaced with an appropriate context when refactoring this function to accept a context parameter.
 	ctx, m.cancelFn = context.WithCancel(context.TODO())
-	go m.dynamicCertificateContent.Run(ctx, 1)
+	done := make(chan struct{})
+	m.done = done
+	go func() {
+		defer close(done)
+		m.dynamicCertificateContent.Run(ctx, 1)
+	}()
 }
 
 // Stop stops watching the certificate and key files
 func (m *kubeletServerCertificateDynamicFileManager) Stop() {
 	if m.cancelFn != nil {
 		m.cancelFn()
+	}
+}
+
+// Wait joins the file watcher after Stop.
+func (m *kubeletServerCertificateDynamicFileManager) Wait() {
+	if m.done != nil {
+		<-m.done
 	}
 }
 

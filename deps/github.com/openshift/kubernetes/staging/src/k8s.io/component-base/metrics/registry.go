@@ -17,6 +17,8 @@ limitations under the License.
 package metrics
 
 import (
+	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
@@ -120,12 +122,19 @@ type resettable interface {
 type KubeRegistry interface {
 	// Deprecated
 	RawMustRegister(...prometheus.Collector)
+	// RawRegisterForRun is the reversible form of RawMustRegister.
+	RawRegisterForRun(Collector) (func(), error)
 	// CustomRegister is our internal variant of Prometheus registry.Register
 	CustomRegister(c StableCollector) error
 	// CustomMustRegister is our internal variant of Prometheus registry.MustRegister
 	CustomMustRegister(cs ...StableCollector)
+	// CustomRegisterForRun registers a fresh stable collector in this registry
+	// and, when non-nil, also in a second Prometheus registerer.
+	CustomRegisterForRun(c StableCollector, also prometheus.Registerer) (func(), error)
 	// Register conforms to Prometheus registry.Register
 	Register(Registerable) error
+	// RegisterForRun is the reversible form of Register.
+	RegisterForRun(Registerable) (func(), error)
 	// MustRegister conforms to Prometheus registry.MustRegister
 	MustRegister(...Registerable)
 	// Unregister conforms to Prometheus registry.Unregister
@@ -221,6 +230,119 @@ func (kr *kubeRegistry) CustomMustRegister(cs ...StableCollector) {
 		}
 	}
 	kr.PromRegistry.MustRegister(collectors...)
+}
+
+// CustomRegisterForRun initializes a fresh stable collector using the current
+// hidden-metrics options and returns cleanup for its registrations. Configure
+// those options before registering: run collectors are not kept in the
+// process-wide list that replays registrations when hidden metrics are enabled.
+func (kr *kubeRegistry) CustomRegisterForRun(c StableCollector, also prometheus.Registerer) (func(), error) {
+	if !c.Create(&kr.version, c) {
+		return nil, nil
+	}
+	return kr.registerForRun(c, also)
+}
+
+// RegisterForRun registers a fresh metric using the current metrics options.
+// It returns no cleanup if the metric was hidden or registration failed.
+func (kr *kubeRegistry) RegisterForRun(c Registerable) (func(), error) {
+	if !c.Create(&kr.version) {
+		return nil, nil
+	}
+	return kr.registerForRun(c, nil)
+}
+
+// RawRegisterForRun registers a checked Prometheus collector, returning its
+// cleanup. A nil collector (e.g. a disabled GaugeFunc) is not registered.
+func (kr *kubeRegistry) RawRegisterForRun(c Collector) (func(), error) {
+	if c == nil {
+		return nil, nil
+	}
+	return kr.registerForRun(c, nil)
+}
+
+// runCollector owns an immutable descriptor set for unregistration and
+// prevents already queued scrapes from calling the collector after cleanup.
+type runCollector struct {
+	descs     []*prometheus.Desc
+	mu        sync.RWMutex
+	collector Collector
+}
+
+func (c *runCollector) Describe(ch chan<- *prometheus.Desc) {
+	for _, desc := range c.descs {
+		ch <- desc
+	}
+}
+
+func (c *runCollector) Collect(ch chan<- prometheus.Metric) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.collector != nil {
+		c.collector.Collect(ch)
+	}
+}
+
+func (c *runCollector) Reset() {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if r, ok := c.collector.(resettable); ok {
+		r.Reset()
+	}
+}
+
+func (c *runCollector) stop() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.collector = nil
+}
+
+func (kr *kubeRegistry) registerForRun(c Collector, also prometheus.Registerer) (func(), error) {
+	scoped := &runCollector{collector: c}
+	descs := make(chan *prometheus.Desc)
+	go func() {
+		defer close(descs)
+		c.Describe(descs)
+	}()
+	for desc := range descs {
+		scoped.descs = append(scoped.descs, desc)
+	}
+	if len(scoped.descs) == 0 {
+		return nil, fmt.Errorf("collector %T has no descriptors and cannot be unregistered", c)
+	}
+
+	if err := kr.PromRegistry.Register(scoped); err != nil {
+		return nil, fmt.Errorf("registering run collector in Kubernetes registry: %w", err)
+	}
+	if also != nil {
+		if err := also.Register(scoped); err != nil {
+			kr.PromRegistry.Unregister(scoped)
+			scoped.stop()
+			return nil, fmt.Errorf("registering run collector in Prometheus registry: %w", err)
+		}
+	}
+	_, resets := c.(resettable)
+	if resets {
+		kr.addResettable(scoped)
+	}
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			if also != nil {
+				also.Unregister(scoped)
+			}
+			kr.PromRegistry.Unregister(scoped)
+			if resets {
+				kr.resetLock.Lock()
+				kr.resettables = slices.DeleteFunc(kr.resettables, func(r resettable) bool {
+					return r == scoped
+				})
+				kr.resetLock.Unlock()
+			}
+			scoped.stop()
+		})
+	}, nil
 }
 
 // RawMustRegister takes a native prometheus.Collector and registers the collector
@@ -337,13 +459,17 @@ func (kr *kubeRegistry) Reset() {
 // BuildVersion is a helper function that can be easily mocked.
 var BuildVersion = version.Get
 
-func newKubeRegistry(v apimachineryversion.Info) *kubeRegistry {
-	r := &kubeRegistry{
+func makeKubeRegistry(v apimachineryversion.Info) *kubeRegistry {
+	return &kubeRegistry{
 		PromRegistry:     prometheus.NewRegistry(),
 		version:          parseVersion(v),
 		hiddenCollectors: make(map[string]Registerable),
 		resettables:      make([]resettable, 0),
 	}
+}
+
+func newKubeRegistry(v apimachineryversion.Info) *kubeRegistry {
+	r := makeKubeRegistry(v)
 
 	registriesLock.Lock()
 	defer registriesLock.Unlock()
@@ -356,6 +482,13 @@ func newKubeRegistry(v apimachineryversion.Info) *kubeRegistry {
 func NewKubeRegistry() KubeRegistry {
 	r := newKubeRegistry(BuildVersion())
 	return r
+}
+
+// NewKubeRegistryForRun creates a registry that is not retained by the
+// process-wide hidden-metrics list. Set the hidden-metrics options before
+// creating metrics for this registry.
+func NewKubeRegistryForRun() KubeRegistry {
+	return makeKubeRegistry(BuildVersion())
 }
 
 func (r *kubeRegistry) RegisterMetaMetrics() {

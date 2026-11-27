@@ -1,0 +1,4126 @@
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/allocation/allocation_manager.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/allocation/allocation_manager.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/allocation/allocation_manager.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/allocation/allocation_manager.go
+@@ -42,6 +42,7 @@
+ 	"k8s.io/kubernetes/pkg/kubelet/lifecycle"
+ 	"k8s.io/kubernetes/pkg/kubelet/metrics"
+ 	"k8s.io/kubernetes/pkg/kubelet/status"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ )
+ 
+ // podStatusManagerStateFile is the file name where status manager stores its state
+@@ -200,7 +201,7 @@
+ 
+ func (m *manager) Run(ctx context.Context) {
+ 	// Start a goroutine to periodically check for pending resizes and process them if needed.
+-	go func() {
++	runlifecycle.GoForRun(ctx, func() {
+ 		logger := klog.FromContext(ctx)
+ 		for {
+ 			select {
+@@ -214,7 +215,7 @@
+ 				return
+ 			}
+ 		}
+-	}()
++	})
+ }
+ 
+ func (m *manager) RetryPendingResizes(ctx context.Context, trigger string) {
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/certificate/kubelet.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/certificate/kubelet.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/certificate/kubelet.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/certificate/kubelet.go
+@@ -41,6 +41,7 @@
+ 	"k8s.io/kubernetes/pkg/features"
+ 	kubeletconfig "k8s.io/kubernetes/pkg/kubelet/apis/config"
+ 	"k8s.io/kubernetes/pkg/kubelet/metrics"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ 	netutils "k8s.io/utils/net"
+ )
+ 
+@@ -73,6 +74,11 @@
+ // NewKubeletServerCertificateManager creates a certificate manager for the kubelet when retrieving a server certificate
+ // or returns an error.
+ func NewKubeletServerCertificateManager(kubeClient clientset.Interface, kubeCfg *kubeletconfig.KubeletConfiguration, nodeName types.NodeName, getAddresses func() []v1.NodeAddress, certDirectory string) (certificate.Manager, error) {
++	return NewKubeletServerCertificateManagerWithContext(context.Background(), kubeClient, kubeCfg, nodeName, getAddresses, certDirectory)
++}
++
++// NewKubeletServerCertificateManagerWithContext provides a serving certificate manager scoped to a managed kubelet run.
++func NewKubeletServerCertificateManagerWithContext(ctx context.Context, kubeClient clientset.Interface, kubeCfg *kubeletconfig.KubeletConfiguration, nodeName types.NodeName, getAddresses func() []v1.NodeAddress, certDirectory string) (certificate.Manager, error) {
+ 	var clientsetFn certificate.ClientsetFunc
+ 	if kubeClient != nil {
+ 		clientsetFn = func(current *tls.Certificate) (clientset.Interface, error) {
+@@ -96,7 +102,13 @@
+ 			StabilityLevel: compbasemetrics.ALPHA,
+ 		},
+ 	)
+-	legacyregistry.MustRegister(certificateRenewFailure)
++	if runlifecycle.IsRunManaged(ctx) {
++		if err := registerCertificateMetric(ctx, certificateRenewFailure); err != nil {
++			return nil, err
++		}
++	} else {
++		legacyregistry.MustRegister(certificateRenewFailure)
++	}
+ 
+ 	certificateRotationAge := compbasemetrics.NewHistogram(
+ 		&compbasemetrics.HistogramOpts{
+@@ -118,7 +130,13 @@
+ 			StabilityLevel: compbasemetrics.ALPHA,
+ 		},
+ 	)
+-	legacyregistry.MustRegister(certificateRotationAge)
++	if runlifecycle.IsRunManaged(ctx) {
++		if err := registerCertificateMetric(ctx, certificateRotationAge); err != nil {
++			return nil, err
++		}
++	} else {
++		legacyregistry.MustRegister(certificateRotationAge)
++	}
+ 
+ 	getTemplate := newGetTemplateFn(nodeName, getAddresses)
+ 
+@@ -134,7 +152,7 @@
+ 	if err != nil {
+ 		return nil, fmt.Errorf("failed to initialize server certificate manager: %v", err)
+ 	}
+-	legacyregistry.RawMustRegister(compbasemetrics.NewGaugeFunc(
++	ttlGauge := compbasemetrics.NewGaugeFunc(
+ 		&compbasemetrics.GaugeOpts{
+ 			Subsystem: metrics.KubeletSubsystem,
+ 			Name:      "certificate_manager_server_ttl_seconds",
+@@ -151,8 +169,30 @@
+ 			}
+ 			return math.Inf(1)
+ 		},
+-	))
++	)
++	if runlifecycle.IsRunManaged(ctx) {
++		cleanup, err := legacyregistry.RawRegisterForRun(ttlGauge)
++		if err != nil {
++			return nil, fmt.Errorf("register serving certificate TTL metric: %w", err)
++		}
++		if cleanup != nil {
++			runlifecycle.CleanupAfterRun(ctx, cleanup)
++		}
++	} else {
++		legacyregistry.RawMustRegister(ttlGauge)
++	}
+ 	return m, nil
++}
++
++func registerCertificateMetric(ctx context.Context, metric compbasemetrics.Registerable) error {
++	cleanup, err := legacyregistry.RegisterForRun(metric)
++	if err != nil {
++		return fmt.Errorf("register certificate metric: %w", err)
++	}
++	if cleanup != nil {
++		runlifecycle.CleanupAfterRun(ctx, cleanup)
++	}
++	return nil
+ }
+ 
+ func addressesToHostnamesAndIPs(addresses []v1.NodeAddress) (dnsNames []string, ips []net.IP) {
+@@ -205,6 +245,20 @@
+ 	keyFile string,
+ 	clientsetFn certificate.ClientsetFunc,
+ ) (certificate.Manager, error) {
++	return NewKubeletClientCertificateManagerWithContext(context.Background(), certDirectory, nodeName, bootstrapCertData, bootstrapKeyData, certFile, keyFile, clientsetFn)
++}
++
++// NewKubeletClientCertificateManagerWithContext scopes metrics to a managed kubelet run.
++func NewKubeletClientCertificateManagerWithContext(
++	ctx context.Context,
++	certDirectory string,
++	nodeName types.NodeName,
++	bootstrapCertData []byte,
++	bootstrapKeyData []byte,
++	certFile string,
++	keyFile string,
++	clientsetFn certificate.ClientsetFunc,
++) (certificate.Manager, error) {
+ 
+ 	certificateStore, err := certificate.NewFileStore(
+ 		"kubelet-client",
+@@ -224,7 +278,13 @@
+ 			StabilityLevel: compbasemetrics.ALPHA,
+ 		},
+ 	)
+-	legacyregistry.Register(certificateRenewFailure)
++	if runlifecycle.IsRunManaged(ctx) {
++		if err := registerCertificateMetric(ctx, certificateRenewFailure); err != nil {
++			return nil, err
++		}
++	} else {
++		legacyregistry.Register(certificateRenewFailure)
++	}
+ 
+ 	m, err := certificate.NewManager(&certificate.Config{
+ 		ClientsetFn: clientsetFn,
+@@ -274,6 +334,7 @@
+ // kubeletServerCertificateDynamicFileManager uses a dynamic CertKeyContentProvider based on cert and key files.
+ type kubeletServerCertificateDynamicFileManager struct {
+ 	cancelFn                  context.CancelFunc
++	done                      chan struct{}
+ 	certFile                  string
+ 	keyFile                   string
+ 	dynamicCertificateContent *dynamiccertificates.DynamicCertKeyPairContent
+@@ -306,7 +367,12 @@
+ 	// Use context.TODO() because we currently do not have a proper context to pass in.
+ 	// This should be replaced with an appropriate context when refactoring this function to accept a context parameter.
+ 	ctx, m.cancelFn = context.WithCancel(context.TODO())
+-	go m.dynamicCertificateContent.Run(ctx, 1)
++	done := make(chan struct{})
++	m.done = done
++	go func() {
++		defer close(done)
++		m.dynamicCertificateContent.Run(ctx, 1)
++	}()
+ }
+ 
+ // Stop stops watching the certificate and key files
+@@ -316,6 +382,13 @@
+ 	}
+ }
+ 
++// Wait joins the file watcher after Stop.
++func (m *kubeletServerCertificateDynamicFileManager) Wait() {
++	if m.done != nil {
++		<-m.done
++	}
++}
++
+ // ServerHealthy always returns true since the file manager doesn't communicate with any server
+ func (m *kubeletServerCertificateDynamicFileManager) ServerHealthy() bool {
+ 	return true
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/clustertrustbundle/clustertrustbundle_manager.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/clustertrustbundle/clustertrustbundle_manager.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/clustertrustbundle/clustertrustbundle_manager.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/clustertrustbundle/clustertrustbundle_manager.go
+@@ -40,6 +40,7 @@
+ 	clientset "k8s.io/client-go/kubernetes"
+ 	"k8s.io/client-go/tools/cache"
+ 	"k8s.io/klog/v2"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ )
+ 
+ const (
+@@ -452,6 +453,7 @@
+ 	}
+ 
+ 	m.manager = clusterTrustBundleManager
++	runlifecycle.CleanupAfterRun(m.contextWithLogger, kubeInformers.Shutdown)
+ 	kubeInformers.Start(m.contextWithLogger.Done())
+ 	m.logger.Info("Started ClusterTrustBundle informer", "apiGroup", foundGV)
+ 
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/config/apiserver.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/config/apiserver.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/config/apiserver.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/config/apiserver.go
+@@ -17,6 +17,7 @@
+ package config
+ 
+ import (
++	"context"
+ 	"time"
+ 
+ 	v1 "k8s.io/api/core/v1"
+@@ -27,6 +28,7 @@
+ 	clientset "k8s.io/client-go/kubernetes"
+ 	"k8s.io/client-go/tools/cache"
+ 	"k8s.io/klog/v2"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ )
+ 
+ // WaitForAPIServerSyncPeriod is the period between checks for the node list/watch initial sync
+@@ -34,34 +36,49 @@
+ 
+ // NewSourceApiserver creates a config source that watches and pulls from the apiserver.
+ func NewSourceApiserver(logger klog.Logger, c clientset.Interface, nodeName types.NodeName, nodeHasSynced func() bool, updates chan<- sourceUpdate) {
++	NewSourceApiserverWithContext(klog.NewContext(context.Background(), logger), c, nodeName, nodeHasSynced, updates)
++}
++
++// NewSourceApiserverWithContext watches apiserver pods for the duration of a managed run.
++func NewSourceApiserverWithContext(ctx context.Context, c clientset.Interface, nodeName types.NodeName, nodeHasSynced func() bool, updates chan<- sourceUpdate) {
++	logger := klog.FromContext(ctx)
++	if !runlifecycle.IsRunManaged(ctx) {
++		ctx = context.WithoutCancel(ctx)
++	}
+ 	lw := cache.NewListWatchFromClient(c.CoreV1().RESTClient(), "pods", metav1.NamespaceAll, fields.OneTermEqualSelector("spec.nodeName", string(nodeName)))
+ 
+ 	// The Reflector responsible for watching pods at the apiserver should be run only after
+ 	// the node sync with the apiserver has completed.
+ 	logger.Info("Waiting for node sync before watching apiserver pods")
+-	go func() {
+-		for {
++	runlifecycle.GoForRun(ctx, func() {
++		if err := wait.PollUntilContextCancel(ctx, WaitForAPIServerSyncPeriod, true, func(context.Context) (bool, error) {
+ 			if nodeHasSynced() {
+ 				logger.V(4).Info("node sync completed")
+-				break
++				return true, nil
+ 			}
+-			time.Sleep(WaitForAPIServerSyncPeriod)
+ 			logger.V(4).Info("node sync has not completed yet")
++			return false, nil
++		}); err != nil {
++			return
+ 		}
+ 		logger.Info("Watching apiserver")
+-		newSourceApiserverFromLW(lw, updates)
+-	}()
++		runSourceApiserver(ctx, lw, updates)
++	})
+ }
+ 
+ // newSourceApiserverFromLW holds creates a config source that watches and pulls from the apiserver.
+ func newSourceApiserverFromLW(lw cache.ListerWatcher, updates chan<- sourceUpdate) {
++	go runSourceApiserver(context.Background(), lw, updates)
++}
++
++func runSourceApiserver(ctx context.Context, lw cache.ListerWatcher, updates chan<- sourceUpdate) {
+ 	send := func(objs []interface{}) {
+ 		var pods []*v1.Pod
+ 		for _, o := range objs {
+ 			pods = append(pods, o.(*v1.Pod))
+ 		}
+-		updates <- sourceUpdate{Pods: pods}
++		sendUpdate(ctx, updates, sourceUpdate{Pods: pods})
+ 	}
+ 	r := cache.NewReflector(lw, &v1.Pod{}, cache.NewUndeltaStore(send, cache.MetaNamespaceKeyFunc), 0)
+-	go r.Run(wait.NeverStop)
++	r.RunWithContext(ctx)
+ }
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/config/config.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/config/config.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/config/config.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/config/config.go
+@@ -153,26 +153,38 @@
+ 
+ 	// deliver update notifications
+ 	if len(removes.Pods) > 0 {
+-		s.updates <- *removes
++		if !sendUpdate(ctx, s.updates, *removes) {
++			return ctx.Err()
++		}
+ 	}
+ 	if len(adds.Pods) > 0 {
+-		s.updates <- *adds
++		if !sendUpdate(ctx, s.updates, *adds) {
++			return ctx.Err()
++		}
+ 	}
+ 	if len(updates.Pods) > 0 {
+-		s.updates <- *updates
++		if !sendUpdate(ctx, s.updates, *updates) {
++			return ctx.Err()
++		}
+ 	}
+ 	if len(deletes.Pods) > 0 {
+-		s.updates <- *deletes
++		if !sendUpdate(ctx, s.updates, *deletes) {
++			return ctx.Err()
++		}
+ 	}
+ 	if firstSet && len(adds.Pods) == 0 && len(updates.Pods) == 0 && len(deletes.Pods) == 0 {
+ 		// Send an empty update when first seeing the source and there are
+ 		// no ADD or UPDATE or DELETE pods from the source. This signals kubelet that
+ 		// the source is ready.
+-		s.updates <- *adds
++		if !sendUpdate(ctx, s.updates, *adds) {
++			return ctx.Err()
++		}
+ 	}
+ 	// Only add reconcile support here, because kubelet doesn't support Snapshot update now.
+ 	if len(reconciles.Pods) > 0 {
+-		s.updates <- *reconciles
++		if !sendUpdate(ctx, s.updates, *reconciles) {
++			return ctx.Err()
++		}
+ 	}
+ 
+ 	return nil
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/config/file.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/config/file.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/config/file.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/config/file.go
+@@ -17,6 +17,7 @@
+ package config
+ 
+ import (
++	"context"
+ 	"fmt"
+ 	"os"
+ 	"path/filepath"
+@@ -31,6 +32,7 @@
+ 	"k8s.io/client-go/tools/cache"
+ 	api "k8s.io/kubernetes/pkg/apis/core"
+ 	"k8s.io/kubernetes/pkg/kubelet/managed"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ 	utilio "k8s.io/utils/io"
+ )
+ 
+@@ -50,6 +52,7 @@
+ }
+ 
+ type sourceFile struct {
++	ctx            context.Context
+ 	path           string
+ 	nodeName       types.NodeName
+ 	period         time.Duration
+@@ -61,44 +64,58 @@
+ 
+ // NewSourceFile watches a config file for changes.
+ func NewSourceFile(logger klog.Logger, path string, nodeName types.NodeName, period time.Duration, updates chan<- sourceUpdate) {
++	NewSourceFileWithContext(klog.NewContext(context.Background(), logger), path, nodeName, period, updates)
++}
++
++// NewSourceFileWithContext watches a config file for the duration of a managed run.
++func NewSourceFileWithContext(ctx context.Context, path string, nodeName types.NodeName, period time.Duration, updates chan<- sourceUpdate) {
++	logger := klog.FromContext(ctx)
+ 	// "github.com/sigma/go-inotify" requires a path without trailing "/"
+ 	path = strings.TrimRight(path, string(os.PathSeparator))
+ 
+ 	config := newSourceFile(path, nodeName, period, updates)
+ 	logger.V(1).Info("Watching path", "path", path)
++	config.ctx = ctx
+ 	config.run(logger)
+ }
+ 
+ func newSourceFile(path string, nodeName types.NodeName, period time.Duration, updates chan<- sourceUpdate) *sourceFile {
+-	send := func(objs []interface{}) {
++	s := &sourceFile{
++		ctx:            context.Background(),
++		path:           path,
++		nodeName:       nodeName,
++		period:         period,
++		fileKeyMapping: map[string]string{},
++		updates:        updates,
++		watchEvents:    make(chan *watchEvent, eventBufferLen),
++	}
++	s.store = cache.NewUndeltaStore(func(objs []interface{}) {
+ 		var pods []*v1.Pod
+ 		for _, o := range objs {
+ 			pods = append(pods, o.(*v1.Pod))
+ 		}
+-		updates <- sourceUpdate{Pods: pods}
+-	}
+-	store := cache.NewUndeltaStore(send, cache.MetaNamespaceKeyFunc)
+-	return &sourceFile{
+-		path:           path,
+-		nodeName:       nodeName,
+-		period:         period,
+-		store:          store,
+-		fileKeyMapping: map[string]string{},
+-		updates:        updates,
+-		watchEvents:    make(chan *watchEvent, eventBufferLen),
+-	}
++		sendUpdate(s.ctx, updates, sourceUpdate{Pods: pods})
++	}, cache.MetaNamespaceKeyFunc)
++	return s
+ }
+ 
+ func (s *sourceFile) run(logger klog.Logger) {
+-	listTicker := time.NewTicker(s.period)
+-
+-	go func() {
++	var stop <-chan struct{}
++	if runlifecycle.IsRunManaged(s.ctx) {
++		stop = s.ctx.Done()
++	}
++
++	runlifecycle.GoForRun(s.ctx, func() {
++		listTicker := time.NewTicker(s.period)
++		defer listTicker.Stop()
+ 		// Read path immediately to speed up startup.
+ 		if err := s.listConfig(logger); err != nil {
+ 			logger.Error(err, "Unable to read config path", "path", s.path)
+ 		}
+ 		for {
+ 			select {
++			case <-stop:
++				return
+ 			case <-listTicker.C:
+ 				if err := s.listConfig(logger); err != nil {
+ 					logger.Error(err, "Unable to read config path", "path", s.path)
+@@ -109,7 +126,7 @@
+ 				}
+ 			}
+ 		}
+-	}()
++	})
+ 
+ 	s.startWatch(logger)
+ }
+@@ -126,7 +143,7 @@
+ 			return err
+ 		}
+ 		// Emit an update with an empty PodList to allow FileSource to be marked as seen
+-		s.updates <- sourceUpdate{Pods: []*v1.Pod{}}
++		sendUpdate(s.ctx, s.updates, sourceUpdate{Pods: []*v1.Pod{}})
+ 		return fmt.Errorf("path does not exist, ignoring")
+ 	}
+ 
+@@ -138,7 +155,7 @@
+ 		}
+ 		if len(pods) == 0 {
+ 			// Emit an update with an empty PodList to allow FileSource to be marked as seen
+-			s.updates <- sourceUpdate{Pods: pods}
++			sendUpdate(s.ctx, s.updates, sourceUpdate{Pods: pods})
+ 			return nil
+ 		}
+ 		return s.replaceStore(pods...)
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/config/file_linux.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/config/file_linux.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/config/file_linux.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/config/file_linux.go
+@@ -31,6 +31,7 @@
+ 
+ 	"k8s.io/apimachinery/pkg/util/wait"
+ 	"k8s.io/client-go/util/flowcontrol"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ )
+ 
+ const (
+@@ -50,18 +51,24 @@
+ 	backOff := flowcontrol.NewBackOff(retryPeriod, maxRetryPeriod)
+ 	backOffID := "watch"
+ 
+-	go wait.Forever(func() {
+-		if backOff.IsInBackOffSinceUpdate(backOffID, time.Now()) {
+-			return
+-		}
++	var stop <-chan struct{}
++	if runlifecycle.IsRunManaged(s.ctx) {
++		stop = s.ctx.Done()
++	}
++	runlifecycle.GoForRun(s.ctx, func() {
++		wait.Until(func() {
++			if backOff.IsInBackOffSinceUpdate(backOffID, time.Now()) {
++				return
++			}
+ 
+-		if err := s.doWatch(logger); err != nil {
+-			logger.Error(err, "Unable to read config path", "path", s.path)
+-			if _, retryable := err.(*retryableError); !retryable {
+-				backOff.Next(backOffID, time.Now())
++			if err := s.doWatch(logger); err != nil {
++				logger.Error(err, "Unable to read config path", "path", s.path)
++				if _, retryable := err.(*retryableError); !retryable {
++					backOff.Next(backOffID, time.Now())
++				}
+ 			}
+-		}
+-	}, retryPeriod)
++		}, retryPeriod, stop)
++	})
+ }
+ 
+ func (s *sourceFile) doWatch(logger klog.Logger) error {
+@@ -71,7 +78,7 @@
+ 			return err
+ 		}
+ 		// Emit an update with an empty PodList to allow FileSource to be marked as seen
+-		s.updates <- sourceUpdate{Pods: []*v1.Pod{}}
++		sendUpdate(s.ctx, s.updates, sourceUpdate{Pods: []*v1.Pod{}})
+ 		return &retryableError{"path does not exist, ignoring"}
+ 	}
+ 
+@@ -86,8 +93,14 @@
+ 		return fmt.Errorf("unable to create inotify for path %q: %v", s.path, err)
+ 	}
+ 
++	var stop <-chan struct{}
++	if runlifecycle.IsRunManaged(s.ctx) {
++		stop = s.ctx.Done()
++	}
+ 	for {
+ 		select {
++		case <-stop:
++			return nil
+ 		case event := <-w.Events:
+ 			if err = s.produceWatchEvent(logger, &event); err != nil {
+ 				return fmt.Errorf("error while processing inotify event (%+v): %v", event, err)
+@@ -121,7 +134,7 @@
+ 		return nil
+ 	}
+ 
+-	s.watchEvents <- &watchEvent{e.Name, eventType}
++	sendUpdate(s.ctx, s.watchEvents, &watchEvent{e.Name, eventType})
+ 	return nil
+ }
+ 
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/config/http.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/config/http.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/config/http.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/config/http.go
+@@ -18,6 +18,7 @@
+ 
+ import (
+ 	"bytes"
++	"context"
+ 	"fmt"
+ 	"net/http"
+ 	"time"
+@@ -25,6 +26,7 @@
+ 	v1 "k8s.io/api/core/v1"
+ 	"k8s.io/apimachinery/pkg/util/wait"
+ 	api "k8s.io/kubernetes/pkg/apis/core"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ 
+ 	"k8s.io/apimachinery/pkg/types"
+ 	"k8s.io/klog/v2"
+@@ -32,6 +34,7 @@
+ )
+ 
+ type sourceURL struct {
++	ctx         context.Context
+ 	url         string
+ 	header      http.Header
+ 	nodeName    types.NodeName
+@@ -43,7 +46,17 @@
+ 
+ // NewSourceURL specifies the URL where to read the Pod configuration from, then watches it for changes.
+ func NewSourceURL(logger klog.Logger, url string, header http.Header, nodeName types.NodeName, period time.Duration, updates chan<- sourceUpdate) {
++	NewSourceURLWithContext(klog.NewContext(context.Background(), logger), url, header, nodeName, period, updates)
++}
++
++// NewSourceURLWithContext watches the manifest URL for the duration of a managed run.
++func NewSourceURLWithContext(ctx context.Context, url string, header http.Header, nodeName types.NodeName, period time.Duration, updates chan<- sourceUpdate) {
++	logger := klog.FromContext(ctx)
++	if !runlifecycle.IsRunManaged(ctx) {
++		ctx = context.WithoutCancel(ctx)
++	}
+ 	config := &sourceURL{
++		ctx:      ctx,
+ 		url:      url,
+ 		header:   header,
+ 		nodeName: nodeName,
+@@ -54,7 +67,7 @@
+ 		client: &http.Client{Timeout: 10 * time.Second},
+ 	}
+ 	logger.V(1).Info("Watching URL", "URL", url)
+-	go wait.Until(func() { config.run(logger) }, period, wait.NeverStop)
++	runlifecycle.GoForRun(ctx, func() { wait.Until(func() { config.run(logger) }, period, ctx.Done()) })
+ }
+ 
+ func (s *sourceURL) run(logger klog.Logger) {
+@@ -82,7 +95,11 @@
+ }
+ 
+ func (s *sourceURL) extractFromURL(logger klog.Logger) error {
+-	req, err := http.NewRequest("GET", s.url, nil)
++	ctx := s.ctx
++	if ctx == nil {
++		ctx = context.Background()
++	}
++	req, err := http.NewRequestWithContext(ctx, "GET", s.url, nil)
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -101,7 +118,7 @@
+ 	}
+ 	if len(data) == 0 {
+ 		// Emit an update with an empty PodList to allow HTTPSource to be marked as seen
+-		s.updates <- sourceUpdate{Pods: []*v1.Pod{}}
++		sendUpdate(ctx, s.updates, sourceUpdate{Pods: []*v1.Pod{}})
+ 		return fmt.Errorf("zero-length data received from %v", s.url)
+ 	}
+ 	// Short circuit if the data has not changed since the last time it was read.
+@@ -117,7 +134,7 @@
+ 			// It parsed but could not be used.
+ 			return singlePodErr
+ 		}
+-		s.updates <- sourceUpdate{Pods: []*v1.Pod{pod}}
++		sendUpdate(ctx, s.updates, sourceUpdate{Pods: []*v1.Pod{pod}})
+ 		return nil
+ 	}
+ 
+@@ -132,7 +149,7 @@
+ 		for i := range podList.Items {
+ 			pods = append(pods, &podList.Items[i])
+ 		}
+-		s.updates <- sourceUpdate{Pods: pods}
++		sendUpdate(ctx, s.updates, sourceUpdate{Pods: pods})
+ 		return nil
+ 	}
+ 
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/config/mux.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/config/mux.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/config/mux.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/config/mux.go
+@@ -22,7 +22,22 @@
+ 
+ 	"k8s.io/apimachinery/pkg/util/wait"
+ 	"k8s.io/klog/v2"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ )
++
++// sendUpdate prevents a producer from blocking after its managed consumer stops.
++func sendUpdate[T any](ctx context.Context, updates chan<- T, update T) bool {
++	if ctx == nil || !runlifecycle.IsRunManaged(ctx) {
++		updates <- update
++		return true
++	}
++	select {
++	case updates <- update:
++		return true
++	case <-ctx.Done():
++		return false
++	}
++}
+ 
+ type merger interface {
+ 	// Invoked when a change from a source is received.  May also function as an incremental
+@@ -70,15 +85,29 @@
+ 	newChannel := make(chan sourceUpdate)
+ 	m.sources[source] = newChannel
+ 
+-	go wait.UntilWithContext(ctx, func(ctx context.Context) { m.listen(ctx, source, newChannel) }, 0)
++	runlifecycle.GoForRun(ctx, func() {
++		wait.UntilWithContext(ctx, func(ctx context.Context) { m.listen(ctx, source, newChannel) }, 0)
++	})
+ 	return newChannel
+ }
+ 
+ func (m *mux) listen(ctx context.Context, source string, listenChannel <-chan sourceUpdate) {
+ 	logger := klog.FromContext(ctx)
+-	for update := range listenChannel {
+-		if err := m.merger.Merge(ctx, source, update); err != nil {
+-			logger.Info("failed merging update", "err", err)
++	var stop <-chan struct{}
++	if runlifecycle.IsRunManaged(ctx) {
++		stop = ctx.Done()
++	}
++	for {
++		select {
++		case <-stop:
++			return
++		case update, ok := <-listenChannel:
++			if !ok {
++				return
++			}
++			if err := m.merger.Merge(ctx, source, update); err != nil && ctx.Err() == nil {
++				logger.Info("failed merging update", "err", err)
++			}
+ 		}
+ 	}
+ }
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/configmap/configmap_manager.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/configmap/configmap_manager.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/configmap/configmap_manager.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/configmap/configmap_manager.go
+@@ -27,6 +27,7 @@
+ 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
+ 	corev1 "k8s.io/kubernetes/pkg/apis/core/v1"
+ 	"k8s.io/kubernetes/pkg/kubelet/util/manager"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ 
+ 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+ 	"k8s.io/apimachinery/pkg/runtime"
+@@ -137,11 +138,19 @@
+ //     referenced objects that aren't referenced from other registered pods
+ //   - every GetObject() returns a value from local cache propagated via watches
+ func NewWatchingConfigMapManager(kubeClient clientset.Interface, resyncInterval time.Duration) Manager {
++	return NewWatchingConfigMapManagerWithContext(context.Background(), kubeClient, resyncInterval)
++}
++
++// NewWatchingConfigMapManagerWithContext scopes watches to a managed kubelet run.
++func NewWatchingConfigMapManagerWithContext(ctx context.Context, kubeClient clientset.Interface, resyncInterval time.Duration) Manager {
++	if !runlifecycle.IsRunManaged(ctx) {
++		ctx = context.TODO()
++	}
+ 	listConfigMap := func(namespace string, opts metav1.ListOptions) (runtime.Object, error) {
+-		return kubeClient.CoreV1().ConfigMaps(namespace).List(context.TODO(), opts)
++		return kubeClient.CoreV1().ConfigMaps(namespace).List(ctx, opts)
+ 	}
+ 	watchConfigMap := func(namespace string, opts metav1.ListOptions) (watch.Interface, error) {
+-		return kubeClient.CoreV1().ConfigMaps(namespace).Watch(context.TODO(), opts)
++		return kubeClient.CoreV1().ConfigMaps(namespace).Watch(ctx, opts)
+ 	}
+ 	newConfigMap := func() runtime.Object {
+ 		return &v1.ConfigMap{}
+@@ -157,6 +166,6 @@
+ 	}
+ 	gr := corev1.Resource("configmap")
+ 	return &configMapManager{
+-		manager: manager.NewWatchBasedManager(listConfigMap, watchConfigMap, newConfigMap, isImmutable, listWatcherWithWatchListSemanticsWrapper, gr, resyncInterval, getConfigMapNames),
++		manager: manager.NewWatchBasedManagerWithContext(ctx, listConfigMap, watchConfigMap, newConfigMap, isImmutable, listWatcherWithWatchListSemanticsWrapper, gr, resyncInterval, getConfigMapNames),
+ 	}
+ }
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/container/cache.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/container/cache.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/container/cache.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/container/cache.go
+@@ -17,6 +17,8 @@
+ package container
+ 
+ import (
++	"context"
++	"slices"
+ 	"sync"
+ 	"time"
+ 
+@@ -56,6 +58,8 @@
+ 	// GetNewerThan is a blocking call that only returns the status
+ 	// when it is newer than the given time.
+ 	GetNewerThan(types.UID, time.Time) (*PodStatus, error)
++	// GetNewerThanWithContext is a cancellable wait for a fresh status.
++	GetNewerThanWithContext(context.Context, types.UID, time.Time) (*PodStatus, error)
+ }
+ 
+ type data struct {
+@@ -111,6 +115,27 @@
+ 	return d.status, d.err
+ }
+ 
++func (c *cache) GetNewerThanWithContext(ctx context.Context, id types.UID, minTime time.Time) (*PodStatus, error) {
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	ch := c.subscribe(id, minTime)
++	select {
++	case d := <-ch:
++		return d.status, d.err
++	case <-ctx.Done():
++		c.lock.Lock()
++		remaining := slices.DeleteFunc(c.subscribers[id], func(r *subRecord) bool { return r.ch == ch })
++		if len(remaining) == 0 {
++			delete(c.subscribers, id)
++		} else {
++			c.subscribers[id] = remaining
++		}
++		c.lock.Unlock()
++		return nil, ctx.Err()
++	}
++}
++
+ // Set sets the PodStatus for the pod only if the data is newer than the cache
+ func (c *cache) Set(id types.UID, status *PodStatus, err error, timestamp time.Time) (updated bool) {
+ 	c.lock.Lock()
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/container/testing/fake_cache.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/container/testing/fake_cache.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/container/testing/fake_cache.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/container/testing/fake_cache.go
+@@ -56,3 +56,10 @@
+ 
+ func (c *fakeCache) SetObservedTime(id types.UID, timestamp time.Time) {
+ }
++
++func (c *fakeCache) GetNewerThanWithContext(ctx context.Context, id types.UID, minTime time.Time) (*container.PodStatus, error) {
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	return c.GetNewerThan(id, minTime)
++}
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/eviction/eviction_manager.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/eviction/eviction_manager.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/eviction/eviction_manager.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/eviction/eviction_manager.go
+@@ -43,6 +43,7 @@
+ 	"k8s.io/kubernetes/pkg/kubelet/metrics"
+ 	"k8s.io/kubernetes/pkg/kubelet/server/stats"
+ 	kubelettypes "k8s.io/kubernetes/pkg/kubelet/types"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ )
+ 
+ const (
+@@ -198,14 +199,14 @@
+ 				if err != nil {
+ 					logger.Info("Eviction manager: failed to create memory threshold notifier", "err", err)
+ 				} else {
+-					go notifier.Start(ctx)
++					runlifecycle.GoForRun(ctx, func() { notifier.Start(ctx) })
+ 					m.thresholdNotifiers = append(m.thresholdNotifiers, notifier)
+ 				}
+ 			}
+ 		}
+ 	}
+ 	// start the eviction manager monitoring
+-	go func() {
++	runlifecycle.GoForRun(ctx, func() {
+ 		for {
+ 			if err := ctx.Err(); err != nil {
+ 				logger.Info("Eviction manager: monitoring loop exiting", "err", err)
+@@ -214,7 +215,7 @@
+ 			evictedPods, err := m.synchronize(ctx, diskInfoProvider, podFunc)
+ 			if evictedPods != nil && err == nil {
+ 				logger.Info("Eviction manager: pods evicted, waiting for pod to be cleaned up", "pods", klog.KObjSlice(evictedPods))
+-				m.waitForPodsCleanup(logger, podCleanedUpFunc, evictedPods)
++				m.waitForPodsCleanup(ctx, podCleanedUpFunc, evictedPods)
+ 			} else {
+ 				if err != nil {
+ 					logger.Error(err, "Eviction manager: failed to synchronize")
+@@ -227,7 +228,7 @@
+ 				}
+ 			}
+ 		}
+-	}()
++	})
+ }
+ 
+ // IsUnderMemoryPressure returns true if the node is under memory pressure.
+@@ -453,13 +454,20 @@
+ 	return nil, nil
+ }
+ 
+-func (m *managerImpl) waitForPodsCleanup(logger klog.Logger, podCleanedUpFunc PodCleanedUpFunc, pods []*v1.Pod) {
++func (m *managerImpl) waitForPodsCleanup(ctx context.Context, podCleanedUpFunc PodCleanedUpFunc, pods []*v1.Pod) {
++	logger := klog.FromContext(ctx)
++	var stop <-chan struct{}
++	if runlifecycle.IsRunManaged(ctx) {
++		stop = ctx.Done()
++	}
+ 	timeout := m.clock.NewTimer(podCleanupTimeout)
+ 	defer timeout.Stop()
+ 	ticker := m.clock.NewTicker(podCleanupPollFreq)
+ 	defer ticker.Stop()
+ 	for {
+ 		select {
++		case <-stop:
++			return
+ 		case <-timeout.C():
+ 			logger.Info("Eviction manager: timed out waiting for pods to be cleaned up", "pods", klog.KObjSlice(pods))
+ 			return
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/eviction/memory_threshold_notifier_others.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/eviction/memory_threshold_notifier_others.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/eviction/memory_threshold_notifier_others.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/eviction/memory_threshold_notifier_others.go
+@@ -21,12 +21,14 @@
+ import (
+ 	"context"
+ 	"fmt"
++	"sync"
+ 
+ 	"k8s.io/apimachinery/pkg/api/resource"
+ 	"k8s.io/klog/v2"
+ 	statsapi "k8s.io/kubelet/pkg/apis/stats/v1alpha1"
+ 	"k8s.io/kubernetes/pkg/kubelet/cm"
+ 	evictionapi "k8s.io/kubernetes/pkg/kubelet/eviction/api"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ )
+ 
+ const (
+@@ -40,6 +42,7 @@
+ 	factory    NotifierFactory
+ 	handler    func(string)
+ 	notifier   CgroupNotifier
++	notifierMu sync.Mutex
+ }
+ 
+ var _ ThresholdNotifier = &linuxMemoryThresholdNotifier{}
+@@ -90,6 +93,8 @@
+ 	memcgThreshold.Sub(*evictionThresholdQuantity)
+ 	memcgThreshold.Add(*inactiveFile)
+ 	logger.V(3).Info("Eviction manager: setting notifier to capacity", "notifier", m.Description(), "capacity", memcgThreshold.String())
++	m.notifierMu.Lock()
++	defer m.notifierMu.Unlock()
+ 	if m.notifier != nil {
+ 		m.notifier.Stop()
+ 	}
+@@ -98,15 +103,34 @@
+ 		return err
+ 	}
+ 	m.notifier = newNotifier
+-	go m.notifier.Start(ctx, m.events)
++	runlifecycle.GoForRun(ctx, func() { newNotifier.Start(ctx, m.events) })
+ 	return nil
+ }
+ 
+ func (m *linuxMemoryThresholdNotifier) Start(ctx context.Context) {
+ 	logger := klog.FromContext(ctx)
+ 	logger.Info("Eviction manager: created memoryThresholdNotifier", "notifier", m.Description())
+-	for range m.events {
+-		m.handler(fmt.Sprintf("eviction manager: %s crossed", m.Description()))
++	var stop <-chan struct{}
++	if runlifecycle.IsRunManaged(ctx) {
++		stop = ctx.Done()
++		runlifecycle.CleanupAfterRun(ctx, func() {
++			m.notifierMu.Lock()
++			defer m.notifierMu.Unlock()
++			if m.notifier != nil {
++				m.notifier.Stop()
++			}
++		})
++	}
++	for {
++		select {
++		case <-stop:
++			return
++		case _, ok := <-m.events:
++			if !ok {
++				return
++			}
++			m.handler(fmt.Sprintf("eviction manager: %s crossed", m.Description()))
++		}
+ 	}
+ }
+ 
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/eviction/threshold_notifier_linux.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/eviction/threshold_notifier_linux.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/eviction/threshold_notifier_linux.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/eviction/threshold_notifier_linux.go
+@@ -25,6 +25,7 @@
+ 	libcontainercgroups "github.com/opencontainers/cgroups"
+ 	"golang.org/x/sys/unix"
+ 	"k8s.io/klog/v2"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ )
+ 
+ const (
+@@ -118,9 +119,15 @@
+ 		logger.Info("Eviction manager: error adding epoll eventfd", "err", err)
+ 		return
+ 	}
++	var runDone <-chan struct{}
++	if runlifecycle.IsRunManaged(ctx) {
++		runDone = ctx.Done()
++	}
+ 	buf := make([]byte, eventSize)
+ 	for {
+ 		select {
++		case <-runDone:
++			return
+ 		case <-n.stop:
+ 			return
+ 		default:
+@@ -139,7 +146,17 @@
+ 			logger.Info("Eviction manager: error reading memcg events", "err", err)
+ 			return
+ 		}
+-		eventCh <- struct{}{}
++		if runDone == nil {
++			eventCh <- struct{}{}
++		} else {
++			select {
++			case eventCh <- struct{}{}:
++			case <-n.stop:
++				return
++			case <-runDone:
++				return
++			}
++		}
+ 	}
+ }
+ 
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/images/image_gc_manager.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/images/image_gc_manager.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/images/image_gc_manager.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/images/image_gc_manager.go
+@@ -41,6 +41,7 @@
+ 	"k8s.io/kubernetes/pkg/kubelet/container"
+ 	"k8s.io/kubernetes/pkg/kubelet/events"
+ 	"k8s.io/kubernetes/pkg/kubelet/metrics"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ 	"k8s.io/kubernetes/pkg/kubelet/util/sliceutils"
+ )
+ 
+@@ -217,22 +218,26 @@
+ 
+ func (im *realImageGCManager) Start(ctx context.Context) {
+ 	logger := klog.FromContext(ctx)
+-	go wait.UntilWithContext(ctx, func(ctx context.Context) {
+-		_, err := im.detectImages(ctx, time.Now())
+-		if err != nil {
+-			logger.Info("Failed to monitor images", "err", err)
+-		}
+-	}, 5*time.Minute)
++	runlifecycle.GoForRun(ctx, func() {
++		wait.UntilWithContext(ctx, func(ctx context.Context) {
++			_, err := im.detectImages(ctx, time.Now())
++			if err != nil {
++				logger.Info("Failed to monitor images", "err", err)
++			}
++		}, 5*time.Minute)
++	})
+ 
+ 	// Start a goroutine periodically updates image cache.
+-	go wait.UntilWithContext(ctx, func(ctx context.Context) {
+-		images, err := im.runtime.ListImages(ctx)
+-		if err != nil {
+-			logger.Info("Failed to update image list", "err", err)
+-		} else {
+-			im.imageCache.set(images)
+-		}
+-	}, 30*time.Second)
++	runlifecycle.GoForRun(ctx, func() {
++		wait.UntilWithContext(ctx, func(ctx context.Context) {
++			images, err := im.runtime.ListImages(ctx)
++			if err != nil {
++				logger.Info("Failed to update image list", "err", err)
++			} else {
++				im.imageCache.set(images)
++			}
++		}, 30*time.Second)
++	})
+ 
+ }
+ 
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/images/image_manager.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/images/image_manager.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/images/image_manager.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/images/image_manager.go
+@@ -41,6 +41,7 @@
+ 	"k8s.io/kubernetes/pkg/kubelet/events"
+ 	"k8s.io/kubernetes/pkg/kubelet/images/pullmanager"
+ 	"k8s.io/kubernetes/pkg/kubelet/metrics"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ 	"k8s.io/kubernetes/pkg/util/parsers"
+ 	"k8s.io/utils/ptr"
+ )
+@@ -84,12 +85,29 @@
+ 	burst int,
+ 	podPullingTimeRecorder ImagePodPullingTimeRecorder,
+ ) ImageManager {
++	return NewImageManagerWithContext(context.Background(), recorder, nodeKeyring, imageService, imagePullManager, imageBackOff, serialized, maxParallelImagePulls, qps, burst, podPullingTimeRecorder)
++}
++
++// NewImageManagerWithContext scopes serialized image pulls to the managed kubelet run.
++func NewImageManagerWithContext(
++	ctx context.Context,
++	recorder record.EventRecorder,
++	nodeKeyring credentialprovider.DockerKeyring,
++	imageService kubecontainer.ImageService,
++	imagePullManager pullmanager.ImagePullManager,
++	imageBackOff *flowcontrol.Backoff,
++	serialized bool,
++	maxParallelImagePulls *int32,
++	qps float32,
++	burst int,
++	podPullingTimeRecorder ImagePodPullingTimeRecorder,
++) ImageManager {
+ 
+ 	imageService = throttleImagePulling(imageService, qps, burst)
+ 
+ 	var puller imagePuller
+ 	if serialized {
+-		puller = newSerialImagePuller(imageService)
++		puller = newSerialImagePuller(ctx, imageService)
+ 	} else {
+ 		puller = newParallelImagePuller(imageService, maxParallelImagePulls)
+ 	}
+@@ -362,9 +380,21 @@
+ 	m.logIt(logger, objRef, v1.EventTypeNormal, events.PullingImage, logPrefix, fmt.Sprintf("Pulling image %q", image))
+ 	startTime := time.Now()
+ 
+-	pullChan := make(chan pullResult)
+-	go m.puller.pullImage(ctx, imgSpec, pullCredentials, pullChan, podSandboxConfig)
+-	imagePullResult := <-pullChan
++	// A buffered reply allows the worker to finish if the managed run is stopped
++	// while the request is in flight. Dispatching is synchronous so the caller
++	// also joins parallel pulls before returning.
++	pullChan := make(chan pullResult, 1)
++	m.puller.pullImage(ctx, imgSpec, pullCredentials, pullChan, podSandboxConfig)
++	var imagePullResult pullResult
++	var stop <-chan struct{}
++	if runlifecycle.IsRunManaged(ctx) {
++		stop = ctx.Done()
++	}
++	select {
++	case imagePullResult = <-pullChan:
++	case <-stop:
++		return "", "", ctx.Err()
++	}
+ 	if imagePullResult.err != nil {
+ 		m.logIt(logger, objRef, v1.EventTypeWarning, events.FailedToPullImage, logPrefix, fmt.Sprintf("Failed to pull image %q: %v", image, imagePullResult.err))
+ 		m.backOff.Next(backOffKey, m.backOff.Clock.Now())
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/images/puller.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/images/puller.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/images/puller.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/images/puller.go
+@@ -24,6 +24,7 @@
+ 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
+ 	"k8s.io/kubernetes/pkg/credentialprovider"
+ 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ )
+ 
+ type pullResult struct {
+@@ -54,7 +55,16 @@
+ 
+ func (pip *parallelImagePuller) pullImage(ctx context.Context, spec kubecontainer.ImageSpec, credentials []credentialprovider.TrackedAuthConfig, pullChan chan<- pullResult, podSandboxConfig *runtimeapi.PodSandboxConfig) {
+ 	if pip.tokens != nil {
+-		pip.tokens <- struct{}{}
++		var stop <-chan struct{}
++		if runlifecycle.IsRunManaged(ctx) {
++			stop = ctx.Done()
++		}
++		select {
++		case pip.tokens <- struct{}{}:
++		case <-stop:
++			pullChan <- pullResult{err: ctx.Err()}
++			return
++		}
+ 		defer func() { <-pip.tokens }()
+ 	}
+ 	startTime := time.Now()
+@@ -81,9 +91,14 @@
+ 	pullRequests chan *imagePullRequest
+ }
+ 
+-func newSerialImagePuller(imageService kubecontainer.ImageService) imagePuller {
++func newSerialImagePuller(ctx context.Context, imageService kubecontainer.ImageService) imagePuller {
++	if !runlifecycle.IsRunManaged(ctx) {
++		ctx = context.WithoutCancel(ctx)
++	}
+ 	imagePuller := &serialImagePuller{imageService, make(chan *imagePullRequest, maxImagePullRequests)}
+-	go wait.Until(imagePuller.processImagePullRequests, time.Second, wait.NeverStop)
++	runlifecycle.GoForRun(ctx, func() {
++		wait.UntilWithContext(ctx, imagePuller.processImagePullRequests, time.Second)
++	})
+ 	return imagePuller
+ }
+ 
+@@ -96,17 +111,32 @@
+ }
+ 
+ func (sip *serialImagePuller) pullImage(ctx context.Context, spec kubecontainer.ImageSpec, credentials []credentialprovider.TrackedAuthConfig, pullChan chan<- pullResult, podSandboxConfig *runtimeapi.PodSandboxConfig) {
+-	sip.pullRequests <- &imagePullRequest{
++	request := &imagePullRequest{
+ 		ctx:              ctx,
+ 		spec:             spec,
+ 		credentials:      credentials,
+ 		pullChan:         pullChan,
+ 		podSandboxConfig: podSandboxConfig,
+ 	}
++	var stop <-chan struct{}
++	if runlifecycle.IsRunManaged(ctx) {
++		stop = ctx.Done()
++	}
++	select {
++	case sip.pullRequests <- request:
++	case <-stop:
++		pullChan <- pullResult{err: ctx.Err()}
++	}
+ }
+ 
+-func (sip *serialImagePuller) processImagePullRequests() {
+-	for pullRequest := range sip.pullRequests {
++func (sip *serialImagePuller) processImagePullRequests(ctx context.Context) {
++	for {
++		var pullRequest *imagePullRequest
++		select {
++		case <-ctx.Done():
++			return
++		case pullRequest = <-sip.pullRequests:
++		}
+ 		startTime := time.Now()
+ 		imageRef, creds, err := sip.imageService.PullImage(pullRequest.ctx, pullRequest.spec, pullRequest.credentials, pullRequest.podSandboxConfig)
+ 		var size uint64
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/kubelet.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/kubelet.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/kubelet.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/kubelet.go
+@@ -21,6 +21,7 @@
+ 	"crypto/tls"
+ 	"errors"
+ 	"fmt"
++	"io"
+ 	"math"
+ 	"net"
+ 	"net/http"
+@@ -47,6 +48,7 @@
+ 
+ 	apiequality "k8s.io/apimachinery/pkg/api/equality"
+ 	v1qos "k8s.io/kubernetes/pkg/apis/core/v1/helper/qos"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/tainttoleration"
+ 	utilfs "k8s.io/kubernetes/pkg/util/filesystem"
+ 	utilpod "k8s.io/kubernetes/pkg/util/pod"
+@@ -379,6 +381,15 @@
+ 	return boMax, boInitial
+ }
+ 
++// startKubeletInformers starts a factory with the lifetime of its owner.
++func startKubeletInformers(ctx context.Context, factory informers.SharedInformerFactory, stopCh <-chan struct{}) {
++	if runlifecycle.IsRunManaged(ctx) {
++		stopCh = ctx.Done()
++		runlifecycle.CleanupAfterRun(ctx, factory.Shutdown)
++	}
++	factory.Start(stopCh)
++}
++
+ // makePodSourceConfig creates a config.PodConfig from the given
+ // KubeletConfiguration or returns an error.
+ func makePodSourceConfig(ctx context.Context, kubeCfg *kubeletconfiginternal.KubeletConfiguration, kubeDeps *Dependencies, nodeName types.NodeName, nodeHasSynced func() bool) (*config.PodConfig, error) {
+@@ -398,18 +409,18 @@
+ 	// define file config source
+ 	if kubeCfg.StaticPodPath != "" {
+ 		logger.Info("Adding static pod path", "path", kubeCfg.StaticPodPath)
+-		config.NewSourceFile(logger, kubeCfg.StaticPodPath, nodeName, kubeCfg.FileCheckFrequency.Duration, cfg.Channel(ctx, kubetypes.FileSource))
++		config.NewSourceFileWithContext(ctx, kubeCfg.StaticPodPath, nodeName, kubeCfg.FileCheckFrequency.Duration, cfg.Channel(ctx, kubetypes.FileSource))
+ 	}
+ 
+ 	// define url config source
+ 	if kubeCfg.StaticPodURL != "" {
+ 		logger.Info("Adding pod URL with HTTP header", "URL", kubeCfg.StaticPodURL, "header", manifestURLHeader)
+-		config.NewSourceURL(logger, kubeCfg.StaticPodURL, manifestURLHeader, nodeName, kubeCfg.HTTPCheckFrequency.Duration, cfg.Channel(ctx, kubetypes.HTTPSource))
++		config.NewSourceURLWithContext(ctx, kubeCfg.StaticPodURL, manifestURLHeader, nodeName, kubeCfg.HTTPCheckFrequency.Duration, cfg.Channel(ctx, kubetypes.HTTPSource))
+ 	}
+ 
+ 	if kubeDeps.KubeClient != nil {
+ 		logger.Info("Adding apiserver pod source")
+-		config.NewSourceApiserver(logger, kubeDeps.KubeClient, nodeName, nodeHasSynced, cfg.Channel(ctx, kubetypes.ApiserverSource))
++		config.NewSourceApiserverWithContext(ctx, kubeDeps.KubeClient, nodeName, nodeHasSynced, cfg.Channel(ctx, kubetypes.ApiserverSource))
+ 	}
+ 	return cfg, nil
+ }
+@@ -519,7 +530,7 @@
+ 		nodeInformer = kubeInformers.Core().V1().Nodes()
+ 		nodeLister = nodeInformer.Lister()
+ 		nodeHasSynced = newNodeHasSyncedFunc(nodeLister, nodeName)
+-		kubeInformers.Start(wait.NeverStop)
++		startKubeletInformers(ctx, kubeInformers, wait.NeverStop)
+ 		logger.Info("Attempting to sync node with API server")
+ 	} else {
+ 		// we don't have a client to sync!
+@@ -582,7 +593,7 @@
+ 		}))
+ 		serviceLister = kubeInformers.Core().V1().Services().Lister()
+ 		serviceHasSynced = kubeInformers.Core().V1().Services().Informer().HasSynced
+-		kubeInformers.Start(wait.NeverStop)
++		startKubeletInformers(ctx, kubeInformers, wait.NeverStop)
+ 	} else {
+ 		serviceIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+ 		serviceLister = corelisters.NewServiceLister(serviceIndexer)
+@@ -614,6 +625,14 @@
+ 		}
+ 	}
+ 
++	if watcher, ok := oomWatcher.(io.Closer); ok {
++		runlifecycle.CleanupAfterRun(ctx, func() {
++			if err := watcher.Close(); err != nil {
++				logger.Error(err, "Failed to close OOM watcher")
++			}
++		})
++	}
++
+ 	clusterDNS := make([]net.IP, 0, len(kubeCfg.ClusterDNS))
+ 	for _, ipEntry := range kubeCfg.ClusterDNS {
+ 		ip := netutils.ParseIPSloppy(ipEntry)
+@@ -639,6 +658,7 @@
+ 	tracer := kubeDeps.TracerProvider.Tracer(instrumentationScope)
+ 
+ 	klet := &Kubelet{
++		runCtx:                        ctx,
+ 		hostname:                     hostname,
+ 		nodeName:                     nodeName,
+ 		kubeClient:                   kubeDeps.KubeClient,
+@@ -694,8 +714,8 @@
+ 	if klet.kubeClient != nil {
+ 		switch kubeCfg.ConfigMapAndSecretChangeDetectionStrategy {
+ 		case kubeletconfiginternal.WatchChangeDetectionStrategy:
+-			secretManager = secret.NewWatchingSecretManager(klet.kubeClient, klet.resyncInterval)
+-			configMapManager = configmap.NewWatchingConfigMapManager(klet.kubeClient, klet.resyncInterval)
++			secretManager = secret.NewWatchingSecretManagerWithContext(ctx, klet.kubeClient, klet.resyncInterval)
++			configMapManager = configmap.NewWatchingConfigMapManagerWithContext(ctx, klet.kubeClient, klet.resyncInterval)
+ 		case kubeletconfiginternal.TTLCacheChangeDetectionStrategy:
+ 			secretManager = secret.NewCachingSecretManager(
+ 				klet.kubeClient, manager.GetObjectTTLFromNodeFunc(ctx, klet.GetNode))
+@@ -723,9 +743,9 @@
+ 
+ 	imageBackOff := flowcontrol.NewBackOff(imageBackOffPeriod, MaxImageBackOff)
+ 
+-	klet.livenessManager = proberesults.NewManager()
+-	klet.readinessManager = proberesults.NewManager()
+-	klet.startupManager = proberesults.NewManager()
++	klet.livenessManager = proberesults.NewManagerWithContext(ctx)
++	klet.readinessManager = proberesults.NewManagerWithContext(ctx)
++	klet.startupManager = proberesults.NewManagerWithContext(ctx)
+ 	podCache := kubecontainer.NewCache()
+ 	klet.podCache = podCache
+ 
+@@ -777,10 +797,14 @@
+ 		return nil, fmt.Errorf("failed to initialize container log manager: %v", err)
+ 	}
+ 	klet.containerLogManager = containerLogManager
++	if logManager, ok := containerLogManager.(interface{ Close() }); ok {
++		runlifecycle.CleanupAfterRun(ctx, logManager.Close)
++	}
+ 
+ 	klet.reasonCache = NewReasonCache()
+ 	klet.workQueue = queue.NewBasicWorkQueue(klet.clock)
+ 	klet.podWorkers = newPodWorkers(
++		ctx,
+ 		klet,
+ 		kubeDeps.Recorder,
+ 		klet.workQueue,
+@@ -804,7 +828,7 @@
+ 		}
+ 	}
+ 
+-	tokenManager := token.NewManager(kubeDeps.KubeClient)
++	tokenManager := token.NewManagerWithContext(ctx, kubeDeps.KubeClient)
+ 	getServiceAccount := func(namespace, name string) (*v1.ServiceAccount, error) {
+ 		return nil, fmt.Errorf("get service account is not implemented")
+ 	}
+@@ -929,7 +953,7 @@
+ 		return nil, err
+ 	}
+ 	klet.containerGC = containerGC
+-	klet.containerDeletor = newPodContainerDeletor(logger, klet.containerRuntime, max(containerGCPolicy.MaxPerPodContainer, minDeadContainerInPod))
++	klet.containerDeletor = newPodContainerDeletor(ctx, klet.containerRuntime, max(containerGCPolicy.MaxPerPodContainer, minDeadContainerInPod))
+ 
+ 	// setup imageManager
+ 	imageManager, err := images.NewImageGCManager(klet.containerRuntime, klet.StatsProvider, postImageGCHooks, kubeDeps.Recorder, nodeRef, imageGCPolicy, kubeDeps.TracerProvider)
+@@ -949,7 +973,7 @@
+ 
+ 		// kubelet configuration that automatically rotates serving certs
+ 		if kubeCfg.ServerTLSBootstrap && utilfeature.DefaultFeatureGate.Enabled(features.RotateKubeletServerCertificate) {
+-			klet.serverCertificateManager, err = kubeletcertificate.NewKubeletServerCertificateManager(klet.kubeClient, kubeCfg, klet.nodeName, func() []v1.NodeAddress {
++			klet.serverCertificateManager, err = kubeletcertificate.NewKubeletServerCertificateManagerWithContext(ctx, klet.kubeClient, kubeCfg, klet.nodeName, func() []v1.NodeAddress {
+ 				return klet.getLastObservedNodeAddresses(ctx)
+ 			}, certDirectory)
+ 			if err != nil {
+@@ -1014,7 +1038,8 @@
+ 	if kubeDeps.ProbeManager != nil {
+ 		klet.probeManager = kubeDeps.ProbeManager
+ 	} else {
+-		klet.probeManager = prober.NewManager(
++		klet.probeManager = prober.NewManagerWithContext(
++			ctx,
+ 			klet.statusManager,
+ 			klet.livenessManager,
+ 			klet.readinessManager,
+@@ -1049,10 +1074,10 @@
+ 			clock.RealClock{},
+ 		)
+ 		klet.podCertificateManager = podCertificateManager
+-		kubeInformers.Start(ctx.Done())
+-		go podCertificateManager.Run(ctx)
+-
+-		metrics.RegisterCollectors(collectors.PodCertificateCollectorFor(podCertificateManager))
++		startKubeletInformers(ctx, kubeInformers, ctx.Done())
++		runlifecycle.GoForRun(ctx, func() { podCertificateManager.Run(ctx) })
++
++		metrics.RegisterRunCollectors(ctx, collectors.PodCertificateCollectorFor(podCertificateManager))
+ 	} else {
+ 		klet.podCertificateManager = &podcertificate.NoOpManager{}
+ 		logger.Info("Not starting PodCertificateRequest manager because we are in static kubelet mode or the PodCertificateProjection feature gate is disabled")
+@@ -1228,6 +1253,9 @@
+ 
+ // Kubelet is the main kubelet implementation.
+ type Kubelet struct {
++	// runCtx owns work that must outlive individual pod sync requests.
++	runCtx context.Context
++
+ 	kubeletConfiguration kubeletconfiginternal.KubeletConfiguration
+ 
+ 	// hostname is the hostname the kubelet detected or was given via flag/config
+@@ -1737,21 +1765,23 @@
+ func (kl *Kubelet) StartGarbageCollection(ctx context.Context) {
+ 	logger := klog.FromContext(ctx)
+ 	loggedContainerGCFailure := false
+-	go wait.UntilWithContext(ctx, func(ctx context.Context) {
+-		if err := kl.containerGC.GarbageCollect(ctx); err != nil {
+-			logger.Error(err, "Container garbage collection failed")
+-			kl.recorder.WithLogger(logger).Eventf(kl.nodeRefWithUID(), v1.EventTypeWarning, events.ContainerGCFailed, "%s", err.Error())
+-			loggedContainerGCFailure = true
+-		} else {
+-			var vLevel klog.Level = 4
+-			if loggedContainerGCFailure {
+-				vLevel = 1
+-				loggedContainerGCFailure = false
+-			}
+-
+-			logger.V(int(vLevel)).Info("Container garbage collection succeeded")
+-		}
+-	}, ContainerGCPeriod)
++	runlifecycle.GoForRun(ctx, func() {
++		wait.UntilWithContext(ctx, func(ctx context.Context) {
++			if err := kl.containerGC.GarbageCollect(ctx); err != nil {
++				logger.Error(err, "Container garbage collection failed")
++				kl.recorder.WithLogger(logger).Eventf(kl.nodeRefWithUID(), v1.EventTypeWarning, events.ContainerGCFailed, "%s", err.Error())
++				loggedContainerGCFailure = true
++			} else {
++				var vLevel klog.Level = 4
++				if loggedContainerGCFailure {
++					vLevel = 1
++					loggedContainerGCFailure = false
++				}
++
++				logger.V(int(vLevel)).Info("Container garbage collection succeeded")
++			}
++		}, ContainerGCPeriod)
++	})
+ 
+ 	// when the high threshold is set to 100, and the max age is 0 (or the max age feature is disabled)
+ 	// stub the image GC manager
+@@ -1762,26 +1792,28 @@
+ 
+ 	prevImageGCFailed := false
+ 	beganGC := time.Now()
+-	go wait.UntilWithContext(ctx, func(ctx context.Context) {
+-		if err := kl.imageManager.GarbageCollect(ctx, beganGC); err != nil {
+-			if prevImageGCFailed {
+-				logger.Error(err, "Image garbage collection failed multiple times in a row")
+-				// Only create an event for repeated failures
+-				kl.recorder.WithLogger(logger).Event(kl.nodeRefWithUID(), v1.EventTypeWarning, events.ImageGCFailed, err.Error())
++	runlifecycle.GoForRun(ctx, func() {
++		wait.UntilWithContext(ctx, func(ctx context.Context) {
++			if err := kl.imageManager.GarbageCollect(ctx, beganGC); err != nil {
++				if prevImageGCFailed {
++					logger.Error(err, "Image garbage collection failed multiple times in a row")
++					// Only create an event for repeated failures
++					kl.recorder.WithLogger(logger).Event(kl.nodeRefWithUID(), v1.EventTypeWarning, events.ImageGCFailed, err.Error())
++				} else {
++					logger.Error(err, "Image garbage collection failed once. Stats initialization may not have completed yet")
++				}
++				prevImageGCFailed = true
+ 			} else {
+-				logger.Error(err, "Image garbage collection failed once. Stats initialization may not have completed yet")
+-			}
+-			prevImageGCFailed = true
+-		} else {
+-			var vLevel klog.Level = 4
+-			if prevImageGCFailed {
+-				vLevel = 1
+-				prevImageGCFailed = false
+-			}
+-
+-			logger.V(int(vLevel)).Info("Image garbage collection succeeded")
+-		}
+-	}, ImageGCPeriod)
++				var vLevel klog.Level = 4
++				if prevImageGCFailed {
++					vLevel = 1
++					prevImageGCFailed = false
++				}
++
++				logger.V(int(vLevel)).Info("Image garbage collection succeeded")
++			}
++		}, ImageGCPeriod)
++	})
+ }
+ 
+ // initializeModules will initialize internal modules that do not require the container runtime to be up.
+@@ -1790,9 +1822,13 @@
+ 	logger := klog.FromContext(ctx)
+ 	// Prometheus metrics.
+ 	metrics.Register()
+-	metrics.RegisterCollectors(
++	listPodStats := kl.StatsProvider.ListPodStats
++	if runlifecycle.IsRunManaged(ctx) {
++		listPodStats = func(context.Context) ([]statsapi.PodStats, error) { return kl.StatsProvider.ListPodStats(ctx) }
++	}
++	metrics.RegisterRunCollectors(ctx,
+ 		collectors.NewVolumeStatsCollector(kl),
+-		collectors.NewLogMetricsCollector(kl.StatsProvider.ListPodStats),
++		collectors.NewLogMetricsCollector(listPodStats),
+ 	)
+ 	metrics.SetNodeName(kl.nodeName)
+ 	servermetrics.Register()
+@@ -1823,11 +1859,17 @@
+ 	// Start the certificate manager if it was enabled.
+ 	if kl.serverCertificateManager != nil {
+ 		kl.serverCertificateManager.Start()
++		runlifecycle.CleanupAfterRun(ctx, func() {
++			kl.serverCertificateManager.Stop()
++			if manager, ok := kl.serverCertificateManager.(interface{ Wait() }); ok {
++				manager.Wait()
++			}
++		})
+ 	}
+ 
+ 	// Start the client CA manager if it was enabled.
+ 	if kl.clientCAManager != nil {
+-		go kl.clientCAManager.Run(1, ctx.Done())
++		runlifecycle.GoForRun(ctx, func() { kl.clientCAManager.Run(1, ctx.Done()) })
+ 	}
+ 
+ 	// Start out of memory watcher.
+@@ -1849,6 +1891,9 @@
+ 	if err := kl.cadvisor.Start(); err != nil {
+ 		// Fail kubelet and rely on the babysitter to retry starting kubelet.
+ 		logger.Error(err, "Failed to start cAdvisor")
++		if runlifecycle.FailRun(ctx, fmt.Errorf("start cAdvisor: %w", err)) {
++			return
++		}
+ 		os.Exit(1)
+ 	}
+ 
+@@ -1860,12 +1905,18 @@
+ 	if err != nil {
+ 		// Fail kubelet and rely on the babysitter to retry starting kubelet.
+ 		logger.Error(err, "Kubelet failed to get node info")
++		if runlifecycle.FailRun(ctx, fmt.Errorf("get kubelet node info: %w", err)) {
++			return
++		}
+ 		os.Exit(1)
+ 	}
+ 	// containerManager must start after cAdvisor because it needs filesystem capacity information
+ 	if err := kl.containerManager.Start(ctx, node, kl.GetActivePods, kl.getNodeAnyWay, kl.sourcesReady, kl.statusManager, kl.runtimeService, kl.supportLocalStorageCapacityIsolation()); err != nil {
+ 		// Fail kubelet and rely on the babysitter to retry starting kubelet.
+ 		logger.Error(err, "Failed to start ContainerManager")
++		if runlifecycle.FailRun(ctx, fmt.Errorf("start ContainerManager: %w", err)) {
++			return
++		}
+ 		os.Exit(1)
+ 	}
+ 	// eviction manager must start after cadvisor because it needs to know if the container runtime has a dedicated imagefs
+@@ -1885,10 +1936,12 @@
+ 	// Start the plugin manager
+ 	logger.V(4).Info("Starting plugin manager")
+ 	pluginManagerStopCh := kl.pluginManagerStopCh
+-	if pluginManagerStopCh == nil {
++	if runlifecycle.IsRunManaged(ctx) {
++		pluginManagerStopCh = ctx.Done()
++	} else if pluginManagerStopCh == nil {
+ 		pluginManagerStopCh = wait.NeverStop
+ 	}
+-	go kl.pluginManager.Run(ctx, kl.sourcesReady, pluginManagerStopCh)
++	runlifecycle.GoForRun(ctx, func() { kl.pluginManager.Run(ctx, kl.sourcesReady, pluginManagerStopCh) })
+ 
+ 	err = kl.shutdownManager.Start(ctx)
+ 	if err != nil {
+@@ -1939,6 +1992,9 @@
+ 	if err := kl.initializeModules(ctx); err != nil {
+ 		kl.recorder.WithLogger(logger).Eventf(kl.nodeRefWithUID(), v1.EventTypeWarning, events.KubeletSetupFailed, "%s", err.Error())
+ 		logger.Error(err, "Failed to initialize internal modules")
++		if runlifecycle.FailRun(ctx, fmt.Errorf("initialize kubelet modules: %w", err)) {
++			return
++		}
+ 		os.Exit(1)
+ 	}
+ 
+@@ -1952,7 +2008,7 @@
+ 	}
+ 
+ 	// Start volume manager
+-	go kl.volumeManager.Run(ctx, kl.sourcesReady)
++	runlifecycle.GoForRun(ctx, func() { kl.volumeManager.Run(ctx, kl.sourcesReady) })
+ 
+ 	if kl.kubeClient != nil {
+ 		// Start two go-routines to update the status.
+@@ -1964,34 +2020,38 @@
+ 		// Introduce some small jittering to ensure that over time the requests won't start
+ 		// accumulating at approximately the same time from the set of nodes due to priority and
+ 		// fairness effect.
+-		go func() {
++		stopCh := wait.NeverStop
++		if runlifecycle.IsRunManaged(ctx) {
++			stopCh = ctx.Done()
++		}
++		runlifecycle.GoForRun(ctx, func() {
+ 			// Call updateRuntimeUp once before syncNodeStatus to make sure kubelet had already checked runtime state
+ 			// otherwise when restart kubelet, syncNodeStatus will report node notReady in first report period
+ 			kl.updateRuntimeUp(ctx)
+-			wait.JitterUntil(func() { kl.syncNodeStatus(ctx) }, kl.nodeStatusUpdateFrequency, 0.04, true, wait.NeverStop)
+-		}()
+-
+-		// Keep the previous detached behavior from context.Background while still
+-		// propagating logging values for contextual logging.
+-		go kl.fastStatusUpdateOnce(context.WithoutCancel(ctx))
+-
+-		// Keep renewing the node lease until the kubelet exits.
+-		// This intentionally does not use the kubelet context so lease renewal can
+-		// continue during graceful shutdown.
+-		go kl.nodeLeaseController.Run(context.Background())
++			wait.JitterUntil(func() { kl.syncNodeStatus(ctx) }, kl.nodeStatusUpdateFrequency, 0.04, true, stopCh)
++		})
++
++		if runlifecycle.IsRunManaged(ctx) {
++			runlifecycle.GoForRun(ctx, func() { kl.fastStatusUpdateOnce(ctx) })
++			runlifecycle.GoForRun(ctx, func() { kl.nodeLeaseController.Run(ctx) })
++		} else {
++			// Keep renewing the node lease during standalone kubelet shutdown.
++			go kl.fastStatusUpdateOnce(context.WithoutCancel(ctx))
++			go kl.nodeLeaseController.Run(context.Background())
++		}
+ 
+ 		// Mirror pods for static pods may not be created immediately during node startup
+ 		// due to node registration or informer sync delays. They will be created eventually
+ 		//  when static pods are resynced (every 1-1.5 minutes).
+ 		// To ensure kube-scheduler is aware of static pod resource usage faster,
+ 		// mirror pods are created as soon as the node registers.
+-		go kl.fastStaticPodsRegistration(ctx)
+-	}
+-	go wait.UntilWithContext(ctx, kl.updateRuntimeUp, 5*time.Second)
++		runlifecycle.GoForRun(ctx, func() { kl.fastStaticPodsRegistration(ctx) })
++	}
++	runlifecycle.GoForRun(ctx, func() { wait.UntilWithContext(ctx, kl.updateRuntimeUp, 5*time.Second) })
+ 
+ 	// Set up iptables util rules
+ 	if kl.makeIPTablesUtilChains {
+-		kl.initNetworkUtil(logger)
++		kl.initNetworkUtil(ctx)
+ 	}
+ 
+ 	// Start component sync loops.
+@@ -1999,7 +2059,12 @@
+ 
+ 	// Start syncing RuntimeClasses if enabled.
+ 	if kl.runtimeClassManager != nil {
+-		kl.runtimeClassManager.Start(wait.NeverStop)
++		if runlifecycle.IsRunManaged(ctx) {
++			kl.runtimeClassManager.Start(ctx.Done())
++			runlifecycle.CleanupAfterRun(ctx, kl.runtimeClassManager.Shutdown)
++		} else {
++			kl.runtimeClassManager.Start(wait.NeverStop)
++		}
+ 	}
+ 
+ 	// Start the pod lifecycle event generator.
+@@ -2271,6 +2336,9 @@
+ 	// Use WithoutCancel instead of a new context.TODO() to propagate trace context
+ 	// Call the container runtime's SyncPod callback
+ 	sctx := context.WithoutCancel(ctx)
++	if runlifecycle.IsRunManaged(ctx) {
++		sctx = trace.ContextWithSpan(klog.NewContext(kl.runCtx, logger), trace.SpanFromContext(ctx))
++	}
+ 	restartingAllContainers := false
+ 	if utilfeature.DefaultFeatureGate.Enabled(features.RestartAllContainersOnContainerExits) {
+ 		for _, cond := range apiPodStatus.Conditions {
+@@ -2356,7 +2424,11 @@
+ 	// TODO(#113606): connect this with the incoming context parameter, which comes from the pod worker.
+ 	// Currently, using that context causes test failures.
+ 	logger := klog.FromContext(ctx)
+-	ctx = klog.NewContext(context.TODO(), logger)
++	if runlifecycle.IsRunManaged(ctx) {
++		ctx = klog.NewContext(kl.runCtx, logger)
++	} else {
++		ctx = klog.NewContext(context.TODO(), logger)
++	}
+ 	logger.V(4).Info("SyncTerminatingPod enter", "pod", klog.KObj(pod), "podUID", pod.UID)
+ 
+ 	ctx, otelSpan := kl.tracer.Start(ctx, "syncTerminatingPod", trace.WithAttributes(
+@@ -2493,7 +2565,11 @@
+ 	// TODO(#113606): connect this with the incoming context parameter, which comes from the pod worker.
+ 	// Currently, using that context causes test failures.
+ 	logger := klog.FromContext(ctx)
+-	ctx = klog.NewContext(context.TODO(), logger)
++	if runlifecycle.IsRunManaged(ctx) {
++		ctx = klog.NewContext(kl.runCtx, logger)
++	} else {
++		ctx = klog.NewContext(context.TODO(), logger)
++	}
+ 	pod := runningPod.ToAPIPod()
+ 	logger.V(4).Info("SyncTerminatingRuntimePod enter", "pod", klog.KObj(pod), "podUID", pod.UID)
+ 	defer logger.V(4).Info("SyncTerminatingRuntimePod exit", "pod", klog.KObj(pod), "podUID", pod.UID)
+@@ -2682,7 +2758,7 @@
+ // three channels (file, apiserver, and http) and creates a union of them. For
+ // any new change seen, will run a sync against desired state and running state. If
+ // no changes are seen to the configuration, will synchronize the last known desired
+-// state every sync-frequency seconds. Never returns.
++// state every sync-frequency seconds.
+ func (kl *Kubelet) syncLoop(ctx context.Context, updates <-chan kubetypes.PodUpdate, handler SyncHandler) {
+ 	logger := klog.FromContext(ctx)
+ 	logger.Info("Starting kubelet main sync loop")
+@@ -2708,10 +2784,19 @@
+ 	}
+ 
+ 	for {
++		if runlifecycle.IsRunManaged(ctx) && ctx.Err() != nil {
++			return
++		}
+ 		if err := kl.runtimeState.runtimeErrors(); err != nil {
+ 			logger.Error(err, "Skipping pod synchronization")
+ 			// exponential backoff
+-			time.Sleep(duration)
++			if runlifecycle.IsRunManaged(ctx) {
++				if !waitForKubeletRun(ctx, duration) {
++					return
++				}
++			} else {
++				time.Sleep(duration)
++			}
+ 			duration = time.Duration(math.Min(float64(max), factor*float64(duration)))
+ 			continue
+ 		}
+@@ -2761,7 +2846,13 @@
+ func (kl *Kubelet) syncLoopIteration(ctx context.Context, configCh <-chan kubetypes.PodUpdate, handler SyncHandler,
+ 	syncCh <-chan time.Time, housekeepingCh <-chan time.Time, plegCh <-chan *pleg.PodLifecycleEvent) bool {
+ 	logger := klog.FromContext(ctx)
++	var runDone <-chan struct{}
++	if runlifecycle.IsRunManaged(ctx) {
++		runDone = ctx.Done()
++	}
+ 	select {
++	case <-runDone:
++		return false
+ 	case u, open := <-configCh:
+ 		// Update from a config source; dispatch it to the right handler
+ 		// callback.
+@@ -3376,6 +3467,9 @@
+ 	kl.oneTimeInitializer.Do(func() {
+ 		kl.initializeRuntimeDependentModules(ctx)
+ 	})
++	if runlifecycle.IsRunManaged(ctx) && ctx.Err() != nil {
++		return
++	}
+ 	kl.runtimeState.setRuntimeSync(kl.clock.Now())
+ }
+ 
+@@ -3471,6 +3565,18 @@
+ 	}
+ }
+ 
++// waitForKubeletRun returns false when the run stops before the delay elapses.
++func waitForKubeletRun(ctx context.Context, delay time.Duration) bool {
++	timer := time.NewTimer(delay)
++	defer timer.Stop()
++	select {
++	case <-ctx.Done():
++		return false
++	case <-timer.C:
++		return true
++	}
++}
++
+ // fastStatusUpdateOnce starts a loop that checks if the current state of kubelet + container runtime
+ // would be able to turn the node ready, and sync the ready state to the apiserver as soon as possible.
+ // Function returns after the node status update after such event, or when the node is already ready.
+@@ -3478,6 +3584,12 @@
+ // kubelet state, runtime status and node statuses ASAP.
+ func (kl *Kubelet) fastStatusUpdateOnce(ctx context.Context) {
+ 	start := kl.clock.Now()
++	if runlifecycle.IsRunManaged(ctx) {
++		_ = wait.PollUntilContextCancel(ctx, 100*time.Millisecond, true, func(ctx context.Context) (bool, error) {
++			return kl.fastNodeStatusUpdate(ctx, kl.clock.Since(start) >= nodeReadyGracePeriod), nil
++		})
++		return
++	}
+ 	stopCh := make(chan struct{})
+ 
+ 	// Keep trying to make fast node status update until either timeout is reached or an update is successful.
+@@ -3647,7 +3759,7 @@
+ 	logger.V(3).Info("OnPodSandboxReady callback invoked", "pod", klog.KObj(pod), "podUID", pod.UID)
+ 
+ 	// update the status asynchronously to avoid blocking the SyncPod flow
+-	go func() {
++	runlifecycle.GoForRun(ctx, func() {
+ 		existingStatus, ok := kl.statusManager.GetPodStatus(pod.UID)
+ 		if !ok {
+ 			existingStatus = pod.Status
+@@ -3668,7 +3780,7 @@
+ 		logger.V(3).Info("Successfully updated PodReadyToStartContainers condition after sandbox creation",
+ 			"pod", klog.KObj(pod),
+ 			"podUID", pod.UID)
+-	}()
++	})
+ 
+ 	return nil
+ }
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/kubelet_network_linux.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/kubelet_network_linux.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/kubelet_network_linux.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/kubelet_network_linux.go
+@@ -19,10 +19,12 @@
+ package kubelet
+ 
+ import (
++	"context"
+ 	"time"
+ 
+ 	"k8s.io/apimachinery/pkg/util/wait"
+ 	"k8s.io/klog/v2"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ 	utiliptables "k8s.io/kubernetes/pkg/util/iptables"
+ )
+ 
+@@ -35,7 +37,12 @@
+ 	KubeFirewallChain utiliptables.Chain = "KUBE-FIREWALL"
+ )
+ 
+-func (kl *Kubelet) initNetworkUtil(logger klog.Logger) {
++func (kl *Kubelet) initNetworkUtil(ctx context.Context) {
++	logger := klog.FromContext(ctx)
++	stop := wait.NeverStop
++	if runlifecycle.IsRunManaged(ctx) {
++		stop = ctx.Done()
++	}
+ 	iptClients := utiliptables.NewBestEffort()
+ 	if len(iptClients) == 0 {
+ 		// We don't log this as an error because kubelet itself doesn't need any
+@@ -51,12 +58,14 @@
+ 		iptClient := iptClients[family]
+ 		if kl.syncIPTablesRules(logger, iptClient) {
+ 			logger.Info("Initialized iptables rules.", "protocol", iptClient.Protocol())
+-			go iptClient.Monitor(
+-				utiliptables.Chain("KUBE-KUBELET-CANARY"),
+-				[]utiliptables.Table{utiliptables.TableMangle, utiliptables.TableNAT, utiliptables.TableFilter},
+-				func() { kl.syncIPTablesRules(logger, iptClient) },
+-				1*time.Minute, wait.NeverStop,
+-			)
++			runlifecycle.GoForRun(ctx, func() {
++				iptClient.Monitor(
++					utiliptables.Chain("KUBE-KUBELET-CANARY"),
++					[]utiliptables.Table{utiliptables.TableMangle, utiliptables.TableNAT, utiliptables.TableFilter},
++					func() { kl.syncIPTablesRules(logger, iptClient) },
++					1*time.Minute, stop,
++				)
++			})
+ 		} else {
+ 			logger.Info("Failed to initialize iptables rules; some functionality may be missing.", "protocol", iptClient.Protocol())
+ 		}
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/kubelet_network_others.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/kubelet_network_others.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/kubelet_network_others.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/kubelet_network_others.go
+@@ -18,7 +18,7 @@
+ 
+ package kubelet
+ 
+-import "k8s.io/klog/v2"
++import "context"
+ 
+ // Do nothing.
+-func (kl *Kubelet) initNetworkUtil(logger klog.Logger) {}
++func (kl *Kubelet) initNetworkUtil(ctx context.Context) {}
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/kubelet_node_status.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/kubelet_node_status.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/kubelet_node_status.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/kubelet_node_status.go
+@@ -46,6 +46,7 @@
+ 	"k8s.io/kubernetes/pkg/kubelet/managed"
+ 	"k8s.io/kubernetes/pkg/kubelet/nodestatus"
+ 	"k8s.io/kubernetes/pkg/kubelet/sharedcpus"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ 	volutil "k8s.io/kubernetes/pkg/volume/util"
+ )
+ 
+@@ -63,7 +64,13 @@
+ 	step := 100 * time.Millisecond
+ 
+ 	for {
+-		time.Sleep(step)
++		if runlifecycle.IsRunManaged(ctx) {
++			if !waitForKubeletRun(ctx, step) {
++				return
++			}
++		} else {
++			time.Sleep(step)
++		}
+ 		step = step * 2
+ 		if step >= 7*time.Second {
+ 			step = 7 * time.Second
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/kubelet_pods.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/kubelet_pods.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/kubelet_pods.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/kubelet_pods.go
+@@ -67,6 +67,7 @@
+ 	"k8s.io/kubernetes/pkg/kubelet/status"
+ 	kubetypes "k8s.io/kubernetes/pkg/kubelet/types"
+ 	envutil "k8s.io/kubernetes/pkg/kubelet/util/env"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ 	utilfs "k8s.io/kubernetes/pkg/util/filesystem"
+ 	utilpod "k8s.io/kubernetes/pkg/util/pod"
+ 	volumeutil "k8s.io/kubernetes/pkg/volume/util"
+@@ -1478,7 +1479,7 @@
+ 	if kl.cgroupsPerQOS {
+ 		pcm := kl.containerManager.NewPodContainerManager()
+ 		logger.V(3).Info("Clean up orphaned pod cgroups")
+-		kl.cleanupOrphanedPodCgroups(logger, pcm, cgroupPods, possiblyRunningPods)
++		kl.cleanupOrphanedPodCgroups(ctx, pcm, cgroupPods, possiblyRunningPods)
+ 	}
+ 
+ 	// Cleanup any backoff entries.
+@@ -2894,7 +2895,8 @@
+ 
+ // cleanupOrphanedPodCgroups removes cgroups that should no longer exist.
+ // it reconciles the cached state of cgroupPods with the specified list of runningPods
+-func (kl *Kubelet) cleanupOrphanedPodCgroups(logger klog.Logger, pcm cm.PodContainerManager, cgroupPods map[types.UID]cm.CgroupName, possiblyRunningPods map[types.UID]sets.Empty) {
++func (kl *Kubelet) cleanupOrphanedPodCgroups(ctx context.Context, pcm cm.PodContainerManager, cgroupPods map[types.UID]cm.CgroupName, possiblyRunningPods map[types.UID]sets.Empty) {
++	logger := klog.FromContext(ctx)
+ 	// Iterate over all the found pods to verify if they should be running
+ 	for uid, val := range cgroupPods {
+ 		// if the pod is in the running set, its not a candidate for cleanup
+@@ -2919,11 +2921,11 @@
+ 		// The error return value of Destroy is explicitly checked and logged,
+ 		// but errors are tolerated since the housekeeping loop loop would
+ 		// again try to delete these unwanted pod cgroups.
+-		go func() {
++		runlifecycle.GoForRun(ctx, func() {
+ 			if err := pcm.Destroy(logger, val); err != nil {
+ 				logger.Info("Failed to destroy orphaned pod cgroup", "podUID", uid, "err", err)
+ 			}
+-		}()
++		})
+ 	}
+ }
+ 
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/kubelet_test.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/kubelet_test.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/kubelet_test.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/kubelet_test.go
+@@ -856,6 +856,7 @@
+ 
+ 	kl.workQueue = queue.NewBasicWorkQueue(clock.RealClock{})
+ 	kl.podWorkers = newPodWorkers(
++		context.Background(),
+ 		kl, kl.recorder, kl.workQueue,
+ 		kl.resyncInterval, backOffPeriod,
+ 		kl.podCache, kl.allocationManager,
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/kuberuntime/kuberuntime_manager.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/kuberuntime/kuberuntime_manager.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/kuberuntime/kuberuntime_manager.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/kuberuntime/kuberuntime_manager.go
+@@ -357,7 +357,8 @@
+ 	}
+ 
+ 	nodeKeyring := credentialprovider.NewDefaultDockerKeyring()
+-	kubeRuntimeManager.imagePuller = images.NewImageManager(
++	kubeRuntimeManager.imagePuller = images.NewImageManagerWithContext(
++		ctx,
+ 		kubecontainer.FilterEventRecorder(recorder),
+ 		nodeKeyring,
+ 		kubeRuntimeManager,
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/logs/container_log_manager.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/logs/container_log_manager.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/logs/container_log_manager.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/logs/container_log_manager.go
+@@ -36,6 +36,7 @@
+ 	internalapi "k8s.io/cri-api/pkg/apis"
+ 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
+ 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ 	"k8s.io/utils/clock"
+ )
+ 
+@@ -140,20 +141,35 @@
+ 	}, nil
+ }
+ 
++// Close releases the queue, including when startup failed before Start.
++func (c *containerLogManager) Close() {
++	c.queue.ShutDown()
++}
++
+ // Start the container log manager.
+ func (c *containerLogManager) Start(ctx context.Context) {
+ 	logger := klog.FromContext(ctx)
+ 	logger.Info("Initializing container log rotate workers", "workers", c.maxWorkers, "monitorPeriod", c.monitoringPeriod)
++	stop := wait.NeverStop
++	if runlifecycle.IsRunManaged(ctx) {
++		stop = ctx.Done()
++		runlifecycle.GoForRun(ctx, func() {
++			<-ctx.Done()
++			c.queue.ShutDown()
++		})
++	}
+ 	for i := 0; i < c.maxWorkers; i++ {
+ 		worker := i + 1
+-		go c.processQueueItems(ctx, worker)
++		runlifecycle.GoForRun(ctx, func() { c.processQueueItems(ctx, worker) })
+ 	}
+ 	// Start a goroutine periodically does container log rotation.
+-	go wait.Forever(func() {
+-		if err := c.rotateLogs(ctx); err != nil {
+-			logger.Error(err, "Failed to rotate container logs")
+-		}
+-	}, c.monitoringPeriod.Duration)
++	runlifecycle.GoForRun(ctx, func() {
++		wait.Until(func() {
++			if err := c.rotateLogs(ctx); err != nil {
++				logger.Error(err, "Failed to rotate container logs")
++			}
++		}, c.monitoringPeriod.Duration, stop)
++	})
+ }
+ 
+ // Clean removes all logs of specified container (including rotated one).
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/nodeshutdown/nodeshutdown_manager.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/nodeshutdown/nodeshutdown_manager.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/nodeshutdown/nodeshutdown_manager.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/nodeshutdown/nodeshutdown_manager.go
+@@ -33,6 +33,7 @@
+ 	kubeletconfig "k8s.io/kubernetes/pkg/kubelet/apis/config"
+ 	"k8s.io/kubernetes/pkg/kubelet/eviction"
+ 	"k8s.io/kubernetes/pkg/kubelet/lifecycle"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ 	"k8s.io/kubernetes/pkg/kubelet/volumemanager"
+ 	"k8s.io/utils/clock"
+ )
+@@ -212,6 +213,7 @@
+ 				m.logger.Error(err, "Failed while waiting for all the volumes belonging to Pods in this group to unmount", "pods", podIdentifiers)
+ 			}
+ 		}()
++		runlifecycle.CleanupAfterRun(ctx, func() { <-doneCh })
+ 
+ 		select {
+ 		case <-doneCh:
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/nodeshutdown/nodeshutdown_manager_linux.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/nodeshutdown/nodeshutdown_manager_linux.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/nodeshutdown/nodeshutdown_manager_linux.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/nodeshutdown/nodeshutdown_manager_linux.go
+@@ -37,6 +37,7 @@
+ 	"k8s.io/kubernetes/pkg/kubelet/lifecycle"
+ 	"k8s.io/kubernetes/pkg/kubelet/metrics"
+ 	"k8s.io/kubernetes/pkg/kubelet/nodeshutdown/systemd"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ )
+ 
+ const (
+@@ -152,7 +153,19 @@
+ 	if err != nil {
+ 		return err
+ 	}
+-	go func() {
++	runlifecycle.CleanupAfterRun(ctx, func() {
++		if m.dbusCon != nil {
++			if m.inhibitLock != 0 {
++				if err := m.releaseInhibitLock(); err != nil {
++					m.logger.Error(err, "Failed to release shutdown inhibitor")
++				}
++			}
++			if err := m.dbusCon.Close(); err != nil {
++				m.logger.Error(err, "Failed to close shutdown monitor")
++			}
++		}
++	})
++	runlifecycle.GoForRun(ctx, func() {
+ 		for {
+ 			if stop != nil {
+ 				select {
+@@ -175,7 +188,7 @@
+ 				m.logger.Error(err, "Unable to watch the node for shutdown events")
+ 			}
+ 		}
+-	}()
++	})
+ 
+ 	m.setMetrics()
+ 	return nil
+@@ -266,7 +279,7 @@
+ 
+ 	events, err := m.dbusCon.MonitorShutdown(m.logger)
+ 	if err != nil {
+-		releaseErr := m.dbusCon.ReleaseInhibitLock(m.inhibitLock)
++		releaseErr := m.releaseInhibitLock()
+ 		if releaseErr != nil {
+ 			return nil, fmt.Errorf("failed releasing inhibitLock: %v and failed monitoring shutdown: %v", releaseErr, err)
+ 		}
+@@ -275,7 +288,7 @@
+ 
+ 	startSucceeded = true
+ 	stop := make(chan struct{})
+-	go func() {
++	runlifecycle.GoForRun(ctx, func() {
+ 		// Monitor for shutdown events. This follows the logind Inhibit Delay pattern described on https://www.freedesktop.org/wiki/Software/systemd/inhibit/
+ 		// 1. When shutdown manager starts, an inhibit lock is taken.
+ 		// 2. When shutdown(true) event is received, process the shutdown and release the inhibit lock.
+@@ -313,7 +326,7 @@
+ 				if isShuttingDown {
+ 					// Update node status and ready condition
+ 					nodeStatusCtx := klog.NewContext(ctx, m.logger)
+-					go m.syncNodeStatus(nodeStatusCtx)
++					runlifecycle.GoForRun(ctx, func() { m.syncNodeStatus(nodeStatusCtx) })
+ 
+ 					if err := m.processShutdownEvent(ctx); err != nil {
+ 						m.logger.Error(err, "Shutdown manager failed to process shutdown event")
+@@ -323,8 +336,17 @@
+ 				}
+ 			}
+ 		}
+-	}()
++	})
+ 	return stop, nil
++}
++
++func (m *managerImpl) releaseInhibitLock() error {
++	lock := m.inhibitLock
++	m.inhibitLock = 0
++	if lock == 0 {
++		return nil
++	}
++	return m.dbusCon.ReleaseInhibitLock(lock)
+ }
+ 
+ func (m *managerImpl) acquireInhibitLock() error {
+@@ -333,7 +355,7 @@
+ 		return err
+ 	}
+ 	if m.inhibitLock != 0 {
+-		m.dbusCon.ReleaseInhibitLock(m.inhibitLock)
++		m.releaseInhibitLock()
+ 	}
+ 	m.inhibitLock = lock
+ 	return nil
+@@ -355,7 +377,7 @@
+ 	activePods := m.getPods()
+ 
+ 	defer func() {
+-		m.dbusCon.ReleaseInhibitLock(m.inhibitLock)
++		m.releaseInhibitLock()
+ 		m.logger.V(1).Info("Shutdown manager completed processing shutdown event, node will shutdown shortly")
+ 	}()
+ 
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/nodeshutdown/systemd/inhibit_linux.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/nodeshutdown/systemd/inhibit_linux.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/nodeshutdown/systemd/inhibit_linux.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/nodeshutdown/systemd/inhibit_linux.go
+@@ -19,6 +19,7 @@
+ package systemd
+ 
+ import (
++	"context"
+ 	"fmt"
+ 	"os"
+ 	"path/filepath"
+@@ -151,13 +152,22 @@
+ 	bus.SystemBus.Signal(busChan)
+ 
+ 	shutdownChan := make(chan bool, 1)
+-
++	var stop <-chan struct{}
++	if conn, ok := bus.SystemBus.(interface{ Context() context.Context }); ok {
++		stop = conn.Context().Done()
++	}
+ 	go func() {
++		defer close(shutdownChan)
+ 		for {
+-			event, ok := <-busChan
+-			if !ok {
+-				close(shutdownChan)
++			var event *dbus.Signal
++			var ok bool
++			select {
++			case <-stop:
+ 				return
++			case event, ok = <-busChan:
++				if !ok {
++					return
++				}
+ 			}
+ 			if event == nil || len(event.Body) == 0 {
+ 				logger.Error(nil, "Failed obtaining shutdown event, PrepareForShutdown event was empty")
+@@ -168,7 +178,11 @@
+ 				logger.Error(nil, "Failed obtaining shutdown event, PrepareForShutdown event was not bool type as expected")
+ 				continue
+ 			}
+-			shutdownChan <- shutdownActive
++			select {
++			case shutdownChan <- shutdownActive:
++			case <-stop:
++				return
++			}
+ 		}
+ 	}()
+ 
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/pleg/evented.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/pleg/evented.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/pleg/evented.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/pleg/evented.go
+@@ -27,6 +27,7 @@
+ 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
+ 	"k8s.io/klog/v2"
+ 	"k8s.io/kubernetes/pkg/kubelet/metrics"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ )
+ 
+ const eventedPLEGContainerEventsChannelCapacity = 1000
+@@ -62,7 +63,7 @@
+ // stream retries are exhausted.
+ func (e *EventedPLEG) Start(ctx context.Context) {
+ 	e.startOnce.Do(func() {
+-		go e.watchEventsChannel(ctx)
++		runlifecycle.GoForRun(ctx, func() { e.watchEventsChannel(ctx) })
+ 	})
+ }
+ 
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/pleg/generic.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/pleg/generic.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/pleg/generic.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/pleg/generic.go
+@@ -31,6 +31,7 @@
+ 	"k8s.io/kubernetes/pkg/features"
+ 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
+ 	"k8s.io/kubernetes/pkg/kubelet/metrics"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ 	"k8s.io/utils/clock"
+ )
+ 
+@@ -168,10 +169,13 @@
+ 	// The RelistPeriod is set after the first relist.
+ 	g.globalRelistTimer = g.clock.NewTimer(0)
+ 
+-	go func() {
++	runlifecycle.GoForRun(ctx, func() {
++		if runlifecycle.IsRunManaged(ctx) {
++			defer g.Stop()
++		}
+ 		for g.workerLoopIteration(ctx) {
+ 		}
+-	}()
++	})
+ }
+ 
+ func (g *GenericPLEG) Stop() {
+@@ -192,8 +196,14 @@
+ func (g *GenericPLEG) workerLoopIteration(ctx context.Context) bool {
+ 	// Use non-blocking selects for prioritized selection.
+ 
+-	// First priority: stopCh
++	var runDone <-chan struct{}
++	if runlifecycle.IsRunManaged(ctx) {
++		runDone = ctx.Done()
++	}
++	// First priority: stop
+ 	select {
++	case <-runDone:
++		return false
+ 	case <-g.stopCh:
+ 		return false
+ 	default:
+@@ -210,6 +220,8 @@
+ 
+ 	// Fallback: blocking select
+ 	select {
++	case <-runDone:
++		return false
+ 	case <-g.stopCh:
+ 		return false
+ 	case <-g.globalRelistTimer.C():
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/pluginmanager/metrics/metrics.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/pluginmanager/metrics/metrics.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/pluginmanager/metrics/metrics.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/pluginmanager/metrics/metrics.go
+@@ -17,11 +17,14 @@
+ package metrics
+ 
+ import (
++	"context"
+ 	"sync"
+ 
+ 	"k8s.io/component-base/metrics"
+ 	"k8s.io/component-base/metrics/legacyregistry"
++	kubeletmetrics "k8s.io/kubernetes/pkg/kubelet/metrics"
+ 	"k8s.io/kubernetes/pkg/kubelet/pluginmanager/cache"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ )
+ 
+ const (
+@@ -56,9 +59,18 @@
+ 
+ // Register registers Plugin Manager metrics.
+ func Register(asw cache.ActualStateOfWorld, dsw cache.DesiredStateOfWorld) {
+-	registerMetrics.Do(func() {
+-		legacyregistry.CustomMustRegister(&totalPluginsCollector{asw: asw, dsw: dsw})
+-	})
++	RegisterWithContext(context.Background(), asw, dsw)
++}
++
++// RegisterWithContext scopes instance collectors to a managed kubelet run.
++func RegisterWithContext(ctx context.Context, asw cache.ActualStateOfWorld, dsw cache.DesiredStateOfWorld) {
++	if runlifecycle.IsRunManaged(ctx) {
++		kubeletmetrics.RegisterRunCollectors(ctx, &totalPluginsCollector{asw: asw, dsw: dsw})
++	} else {
++		registerMetrics.Do(func() {
++			legacyregistry.CustomMustRegister(&totalPluginsCollector{asw: asw, dsw: dsw})
++		})
++	}
+ }
+ 
+ type totalPluginsCollector struct {
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/pluginmanager/operationexecutor/operation_executor.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/pluginmanager/operationexecutor/operation_executor.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/pluginmanager/operationexecutor/operation_executor.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/pluginmanager/operationexecutor/operation_executor.go
+@@ -57,7 +57,16 @@
+ // NewOperationExecutor returns a new instance of OperationExecutor.
+ func NewOperationExecutor(
+ 	operationGenerator OperationGenerator) OperationExecutor {
++	return newOperationExecutor(operationGenerator)
++}
+ 
++// NewOperationExecutorWithWait returns a function that joins pending operations after scheduling stops.
++func NewOperationExecutorWithWait(operationGenerator OperationGenerator) (OperationExecutor, func()) {
++	oe := newOperationExecutor(operationGenerator)
++	return oe, oe.pendingOperations.WaitForCompletion
++}
++
++func newOperationExecutor(operationGenerator OperationGenerator) *operationExecutor {
+ 	return &operationExecutor{
+ 		pendingOperations:  goroutinemap.NewGoRoutineMap(true /* exponentialBackOffOnError */),
+ 		operationGenerator: operationGenerator,
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/pluginmanager/plugin_manager.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/pluginmanager/plugin_manager.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/pluginmanager/plugin_manager.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/pluginmanager/plugin_manager.go
+@@ -29,6 +29,7 @@
+ 	"k8s.io/kubernetes/pkg/kubelet/pluginmanager/operationexecutor"
+ 	"k8s.io/kubernetes/pkg/kubelet/pluginmanager/pluginwatcher"
+ 	"k8s.io/kubernetes/pkg/kubelet/pluginmanager/reconciler"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ )
+ 
+ // PluginManager runs a set of asynchronous loops that figure out which plugins
+@@ -57,12 +58,9 @@
+ 	recorder record.EventRecorder) PluginManager {
+ 	asw := cache.NewActualStateOfWorld()
+ 	dsw := cache.NewDesiredStateOfWorld()
++	executor, waitForOperations := operationexecutor.NewOperationExecutorWithWait(operationexecutor.NewOperationGenerator(recorder))
+ 	reconciler := reconciler.NewReconciler(
+-		operationexecutor.NewOperationExecutor(
+-			operationexecutor.NewOperationGenerator(
+-				recorder,
+-			),
+-		),
++		executor,
+ 		loopSleepDuration,
+ 		dsw,
+ 		asw,
+@@ -74,6 +72,7 @@
+ 			dsw,
+ 		),
+ 		reconciler:          reconciler,
++		waitForOperations:   waitForOperations,
+ 		desiredStateOfWorld: dsw,
+ 		actualStateOfWorld:  asw,
+ 	}
+@@ -82,6 +81,8 @@
+ 
+ // pluginManager implements the PluginManager interface
+ type pluginManager struct {
++	waitForOperations func()
++
+ 	// desiredStateOfWorldPopulator (the plugin watcher) runs an asynchronous
+ 	// periodic loop to populate the desiredStateOfWorld.
+ 	desiredStateOfWorldPopulator *pluginwatcher.Watcher
+@@ -119,9 +120,14 @@
+ 	logger.V(2).Info("The desired_state_of_world populator (plugin watcher) starts")
+ 
+ 	logger.Info("Starting Kubelet Plugin Manager")
+-	go pm.reconciler.Run(ctx)
++	runlifecycle.GoForRun(ctx, func() {
++		if runlifecycle.IsRunManaged(ctx) {
++			defer pm.waitForOperations()
++		}
++		pm.reconciler.Run(ctx)
++	})
+ 
+-	metrics.Register(pm.actualStateOfWorld, pm.desiredStateOfWorld)
++	metrics.RegisterWithContext(ctx, pm.actualStateOfWorld, pm.desiredStateOfWorld)
+ 	<-stopCh
+ 	logger.Info("Shutting down Kubelet Plugin Manager")
+ }
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/pluginmanager/pluginwatcher/plugin_watcher.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/pluginmanager/pluginwatcher/plugin_watcher.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/pluginmanager/pluginwatcher/plugin_watcher.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/pluginmanager/pluginwatcher/plugin_watcher.go
+@@ -27,6 +27,7 @@
+ 
+ 	"k8s.io/kubernetes/pkg/kubelet/pluginmanager/cache"
+ 	"k8s.io/kubernetes/pkg/kubelet/util"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ 	utilfs "k8s.io/kubernetes/pkg/util/filesystem"
+ )
+ 
+@@ -69,7 +70,8 @@
+ 		logger.Error(err, "Failed to traverse plugin socket path", "path", w.path)
+ 	}
+ 
+-	go func(fsWatcher *fsnotify.Watcher) {
++	runlifecycle.GoForRun(ctx, func() {
++		defer fsWatcher.Close()
+ 		for {
+ 			select {
+ 			case event := <-fsWatcher.Events:
+@@ -89,11 +91,10 @@
+ 				}
+ 				continue
+ 			case <-stopCh:
+-				w.fsWatcher.Close()
+ 				return
+ 			}
+ 		}
+-	}(fsWatcher)
++	})
+ 
+ 	return nil
+ }
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/pod_container_deletor.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/pod_container_deletor.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/pod_container_deletor.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/pod_container_deletor.go
+@@ -23,6 +23,7 @@
+ 	"k8s.io/apimachinery/pkg/util/wait"
+ 	"k8s.io/klog/v2"
+ 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ )
+ 
+ const (
+@@ -44,19 +45,26 @@
+ 	return a[i].CreatedAt.After(a[j].CreatedAt)
+ }
+ 
+-func newPodContainerDeletor(logger klog.Logger, runtime kubecontainer.Runtime, containersToKeep int) *podContainerDeletor {
++func newPodContainerDeletor(ctx context.Context, runtime kubecontainer.Runtime, containersToKeep int) *podContainerDeletor {
+ 	buffer := make(chan kubecontainer.ContainerID, containerDeletorBufferLimit)
+-	// Keep the container deletor worker detached from the main kubelet context tree
+-	// while still propagating the caller's logger into DeleteContainer calls.
+-	deleteCtx := klog.NewContext(context.TODO(), logger)
+-	go wait.Until(func() {
+-		for {
+-			id := <-buffer
+-			if err := runtime.DeleteContainer(deleteCtx, id); err != nil {
+-				logger.Info("DeleteContainer returned error", "containerID", id, "err", err)
++	logger := klog.FromContext(ctx)
++	if !runlifecycle.IsRunManaged(ctx) {
++		ctx = context.WithoutCancel(ctx)
++	}
++	runlifecycle.GoForRun(ctx, func() {
++		wait.UntilWithContext(ctx, func(ctx context.Context) {
++			for {
++				select {
++				case <-ctx.Done():
++					return
++				case id := <-buffer:
++					if err := runtime.DeleteContainer(ctx, id); err != nil {
++						logger.Info("DeleteContainer returned error", "containerID", id, "err", err)
++					}
++				}
+ 			}
+-		}
+-	}, 0, wait.NeverStop)
++		}, 0)
++	})
+ 
+ 	return &podContainerDeletor{
+ 		worker:           buffer,
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/pod_workers.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/pod_workers.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/pod_workers.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/pod_workers.go
+@@ -41,6 +41,7 @@
+ 	"k8s.io/kubernetes/pkg/kubelet/metrics"
+ 	kubetypes "k8s.io/kubernetes/pkg/kubelet/types"
+ 	"k8s.io/kubernetes/pkg/kubelet/util/queue"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ 	"k8s.io/utils/clock"
+ )
+ 
+@@ -570,6 +571,9 @@
+ // or permanently (if the phase of the pod is set to a terminal phase
+ // in the pod status change).
+ type podWorkers struct {
++	// runCtx is set only for an embedded, restartable kubelet.
++	runCtx context.Context
++
+ 	// Protects all per worker fields.
+ 	podLock sync.Mutex
+ 	// podsSynced is true once the pod worker has been synced at least once,
+@@ -622,6 +626,7 @@
+ }
+ 
+ func newPodWorkers(
++	ctx context.Context,
+ 	podSyncer podSyncer,
+ 	recorder record.EventRecorder,
+ 	workQueue queue.WorkQueue,
+@@ -629,7 +634,12 @@
+ 	podCache kubecontainer.ROCache,
+ 	allocationManager allocation.Manager,
+ ) PodWorkers {
++	var runCtx context.Context
++	if runlifecycle.IsRunManaged(ctx) {
++		runCtx = ctx
++	}
+ 	return &podWorkers{
++		runCtx:                             runCtx,
+ 		podSyncStatuses:                    map[types.UID]*podSyncStatus{},
+ 		podUpdates:                         map[types.UID]chan struct{}{},
+ 		startedStaticPodsByFullname:        map[string]types.UID{},
+@@ -760,6 +770,12 @@
+ // discovered to have a terminal phase (Succeeded or Failed), or evicted by the kubelet.
+ func (p *podWorkers) UpdatePod(ctx context.Context, options UpdatePodOptions) {
+ 	logger := klog.FromContext(ctx)
++	if p.runCtx != nil {
++		if p.runCtx.Err() != nil {
++			return
++		}
++		ctx = klog.NewContext(p.runCtx, logger)
++	}
+ 	// Handle when the pod is an orphan (no config) and we only have runtime status by running only
+ 	// the terminating part of the lifecycle. A running pod contains only a minimal set of information
+ 	// about the pod
+@@ -970,13 +986,12 @@
+ 		}
+ 
+ 		// spawn a pod worker
+-		go func() {
+-			// TODO: this should be a wait.Until with backoff to handle panics, and
+-			// accept a context for shutdown
++		runlifecycle.GoForRun(ctx, func() {
++			// TODO: this should be a wait.Until with backoff to handle panics.
+ 			defer runtime.HandleCrash()
+ 			defer logger.V(3).Info("Pod worker has stopped", "podUID", uid)
+ 			p.podWorkerLoop(ctx, uid, outCh)
+-		}()
++		})
+ 	}
+ 
+ 	// measure the maximum latency between a call to UpdatePod and when the pod worker reacts to it
+@@ -1164,7 +1179,10 @@
+ 
+ 	if status.ctx == nil || status.ctx.Err() != nil {
+ 		// create a context with parentCtx's values, and reuse it until it is canceled
+-		status.ctx, status.cancelFn = context.WithCancel(context.WithoutCancel(parentCtx))
++		if p.runCtx == nil {
++			parentCtx = context.WithoutCancel(parentCtx)
++		}
++		status.ctx, status.cancelFn = context.WithCancel(parentCtx)
+ 	}
+ 	ctx = status.ctx
+ 
+@@ -1244,7 +1262,19 @@
+ // queued immediately and no kubelet action is required.
+ func (p *podWorkers) podWorkerLoop(parentCtx context.Context, podUID types.UID, podUpdates <-chan struct{}) {
+ 	var lastSyncTime time.Time
+-	for range podUpdates {
++	var stopped <-chan struct{}
++	if p.runCtx != nil {
++		stopped = p.runCtx.Done()
++	}
++	for {
++		select {
++		case <-stopped:
++			return
++		case _, ok := <-podUpdates:
++			if !ok || (p.runCtx != nil && p.runCtx.Err() != nil) {
++				return
++			}
++		}
+ 		ctx, update, canStart, canEverStart, ok := p.startPodSync(parentCtx, podUID)
+ 		// If we had no update waiting, it means someone initialized the channel without filling out pendingUpdate.
+ 		if !ok {
+@@ -1285,7 +1315,11 @@
+ 				//  Improving this latency also reduces the possibility that a terminated
+ 				//  container's status is garbage collected before we have a chance to update the
+ 				//  API server (thus losing the exit code).
+-				status, err = p.podCache.GetNewerThan(update.Options.Pod.UID, lastSyncTime)
++				if p.runCtx != nil {
++					status, err = p.podCache.GetNewerThanWithContext(p.runCtx, update.Options.Pod.UID, lastSyncTime)
++				} else {
++					status, err = p.podCache.GetNewerThan(update.Options.Pod.UID, lastSyncTime)
++				}
+ 
+ 				if err != nil {
+ 					// This is the legacy event thrown by manage pod loop all other events are now dispatched
+@@ -1728,8 +1762,14 @@
+ 				},
+ 			})
+ 
+-		// wait for either a response, or a timeout
++		// wait for either a response, a timeout, or the end of the managed run.
++		var stop <-chan struct{}
++		if runlifecycle.IsRunManaged(ctx) {
++			stop = ctx.Done()
++		}
+ 		select {
++		case <-stop:
++			return ctx.Err()
+ 		case <-ch:
+ 			return nil
+ 		case <-time.After(timeoutDuration):
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/pod_workers_test.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/pod_workers_test.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/pod_workers_test.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/pod_workers_test.go
+@@ -406,6 +406,7 @@
+ 	fakeQueue := &fakeQueue{}
+ 	clock := clocktesting.NewFakePassiveClock(time.Unix(1, 0))
+ 	w := newPodWorkers(
++		context.Background(),
+ 		&podSyncerFuncs{
+ 			syncPod: func(ctx context.Context, updateType kubetypes.SyncPodType, pod, mirrorPod *v1.Pod, podStatus *kubecontainer.PodStatus) (bool, func(), error) {
+ 				func() {
+@@ -2163,6 +2164,7 @@
+ 	realPodSyncer.syncPod = kubeletForRealWorkers.SyncPodWithWaitGroup
+ 
+ 	realPodWorkers := newPodWorkers(
++		context.Background(),
+ 		realPodSyncer,
+ 		fakeRecorder,
+ 		queue.NewBasicWorkQueue(&clock.RealClock{}),
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/podcertificate/podcertificatemanager.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/podcertificate/podcertificatemanager.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/podcertificate/podcertificatemanager.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/podcertificate/podcertificatemanager.go
+@@ -49,6 +49,7 @@
+ 	"k8s.io/client-go/util/workqueue"
+ 	"k8s.io/klog/v2"
+ 	"k8s.io/utils/clock"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ )
+ 
+ // PodManager is a local wrapper interface for pod.Manager.
+@@ -336,14 +337,17 @@
+ }
+ 
+ func (m *IssuingManager) Run(ctx context.Context) {
++	if runlifecycle.IsRunManaged(ctx) {
++		defer m.projectionQueue.ShutDown()
++	}
+ 	logger := klog.FromContext(ctx)
+ 	logger.Info("podcertificate.IssuingManager starting up")
+ 	if !cache.WaitForCacheSync(ctx.Done(), m.pcrInformer.HasSynced, m.nodeInformer.HasSynced) {
+ 		return
+ 	}
+ 
+-	go wait.JitterUntilWithContext(ctx, m.runRefreshPass, 1*time.Minute, 1.0, false)
+-	go wait.UntilWithContext(ctx, m.runProjectionProcessor, time.Second)
++	runlifecycle.GoForRun(ctx, func() { wait.JitterUntilWithContext(ctx, m.runRefreshPass, 1*time.Minute, 1.0, false) })
++	runlifecycle.GoForRun(ctx, func() { wait.UntilWithContext(ctx, m.runProjectionProcessor, time.Second) })
+ 	<-ctx.Done()
+ 
+ 	m.projectionQueue.ShutDown()
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/prober/prober_manager.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/prober/prober_manager.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/prober/prober_manager.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/prober/prober_manager.go
+@@ -35,6 +35,7 @@
+ 	"k8s.io/kubernetes/pkg/kubelet/prober/results"
+ 	"k8s.io/kubernetes/pkg/kubelet/status"
+ 	kubeutil "k8s.io/kubernetes/pkg/kubelet/util"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ 	"k8s.io/utils/clock"
+ )
+ 
+@@ -94,6 +95,8 @@
+ }
+ 
+ type manager struct {
++	runCtx context.Context
++
+ 	// Map of active workers for probes
+ 	workers map[probeKey]*worker
+ 	// Lock for accessing & mutating workers
+@@ -125,9 +128,25 @@
+ 	startupManager results.Manager,
+ 	runner kubecontainer.CommandRunner,
+ 	recorder record.EventRecorderLogger) Manager {
+-
++	return NewManagerWithContext(context.Background(), statusManager, livenessManager, readinessManager, startupManager, runner, recorder)
++}
++
++// NewManagerWithContext creates a probe manager whose workers stop with a managed kubelet run.
++func NewManagerWithContext(
++	ctx context.Context,
++	statusManager status.Manager,
++	livenessManager results.Manager,
++	readinessManager results.Manager,
++	startupManager results.Manager,
++	runner kubecontainer.CommandRunner,
++	recorder record.EventRecorderLogger) Manager {
++	var runCtx context.Context
++	if runlifecycle.IsRunManaged(ctx) {
++		runCtx = ctx
++	}
+ 	prober := newProber(runner, recorder)
+ 	return &manager{
++		runCtx:           runCtx,
+ 		statusManager:    statusManager,
+ 		prober:           prober,
+ 		readinessManager: readinessManager,
+@@ -198,7 +217,11 @@
+ 	// already running keeps executing in a container that is being killed until its
+ 	// own TimeoutSeconds elapses. The fix is a per-worker cancellable context
+ 	// cancelled by stop(), not the pod sync context, which cancels too early.
+-	ctx = context.WithoutCancel(ctx)
++	if m.runCtx != nil {
++		ctx = klog.NewContext(m.runCtx, logger)
++	} else {
++		ctx = context.WithoutCancel(ctx)
++	}
+ 	key := probeKey{podUID: pod.UID}
+ 	for _, c := range append(pod.Spec.Containers, getRestartableInitContainers(pod)...) {
+ 		key.containerName = c.Name
+@@ -212,7 +235,7 @@
+ 			}
+ 			w := newWorker(m, startup, pod, c)
+ 			m.workers[key] = w
+-			go w.run(ctx)
++			runlifecycle.GoForRun(ctx, func() { w.run(ctx) })
+ 		}
+ 
+ 		if c.ReadinessProbe != nil {
+@@ -224,7 +247,7 @@
+ 			}
+ 			w := newWorker(m, readiness, pod, c)
+ 			m.workers[key] = w
+-			go w.run(ctx)
++			runlifecycle.GoForRun(ctx, func() { w.run(ctx) })
+ 		}
+ 
+ 		if c.LivenessProbe != nil {
+@@ -236,7 +259,7 @@
+ 			}
+ 			w := newWorker(m, liveness, pod, c)
+ 			m.workers[key] = w
+-			go w.run(ctx)
++			runlifecycle.GoForRun(ctx, func() { w.run(ctx) })
+ 		}
+ 	}
+ }
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/prober/results/results_manager.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/prober/results/results_manager.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/prober/results/results_manager.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/prober/results/results_manager.go
+@@ -17,11 +17,13 @@
+ package results
+ 
+ import (
++	"context"
+ 	"sync"
+ 
+ 	v1 "k8s.io/api/core/v1"
+ 	"k8s.io/apimachinery/pkg/types"
+ 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ )
+ 
+ // Manager provides a probe results cache and channel of updates.
+@@ -91,13 +93,24 @@
+ 	cache map[kubecontainer.ContainerID]Result
+ 	// channel of updates
+ 	updates chan Update
++	stop    <-chan struct{}
+ }
+ 
+ var _ Manager = &manager{}
+ 
+ // NewManager creates and returns an empty results manager.
+ func NewManager() Manager {
++	return NewManagerWithContext(context.Background())
++}
++
++// NewManagerWithContext creates a results manager whose sends stop with a managed kubelet run.
++func NewManagerWithContext(ctx context.Context) Manager {
++	var stop <-chan struct{}
++	if runlifecycle.IsRunManaged(ctx) {
++		stop = ctx.Done()
++	}
+ 	return &manager{
++		stop:    stop,
+ 		cache:   make(map[kubecontainer.ContainerID]Result),
+ 		updates: make(chan Update, 20),
+ 	}
+@@ -112,7 +125,10 @@
+ 
+ func (m *manager) Set(id kubecontainer.ContainerID, result Result, pod *v1.Pod) {
+ 	if m.setInternal(id, result) {
+-		m.updates <- Update{id, result, pod.UID}
++		select {
++		case m.updates <- Update{id, result, pod.UID}:
++		case <-m.stop:
++		}
+ 	}
+ }
+ 
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/prober/worker.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/prober/worker.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/prober/worker.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/prober/worker.go
+@@ -163,7 +163,12 @@
+ 	// Let the worker wait for a random portion of tickerPeriod before probing.
+ 	// Do it only if the kubelet has started recently.
+ 	if probeTickerPeriod > time.Since(w.probeManager.start) {
+-		time.Sleep(time.Duration(rand.Float64() * float64(probeTickerPeriod)))
++		timer := time.NewTimer(time.Duration(rand.Float64() * float64(probeTickerPeriod)))
++		select {
++		case <-ctx.Done():
++		case <-timer.C:
++		}
++		timer.Stop()
+ 	}
+ 
+ 	probeTicker := time.NewTicker(probeTickerPeriod)
+@@ -184,9 +189,11 @@
+ 	}()
+ 
+ probeLoop:
+-	for w.doProbe(ctx) {
++	for ctx.Err() == nil && w.doProbe(ctx) {
+ 		// Wait for next probe tick.
+ 		select {
++		case <-ctx.Done():
++			break probeLoop
+ 		case <-w.stopCh:
+ 			break probeLoop
+ 		case <-probeTicker.C:
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/runtimeclass/runtimeclass_manager.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/runtimeclass/runtimeclass_manager.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/runtimeclass/runtimeclass_manager.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/runtimeclass/runtimeclass_manager.go
+@@ -49,6 +49,11 @@
+ 	m.informerFactory.Start(stopCh)
+ }
+ 
++// Shutdown waits for the informer started by Start to stop.
++func (m *Manager) Shutdown() {
++	m.informerFactory.Shutdown()
++}
++
+ // WaitForCacheSync exposes the WaitForCacheSync method on the informer factory for testing
+ // purposes.
+ func (m *Manager) WaitForCacheSync(stopCh <-chan struct{}) {
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/secret/secret_manager.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/secret/secret_manager.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/secret/secret_manager.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/secret/secret_manager.go
+@@ -27,6 +27,7 @@
+ 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
+ 	corev1 "k8s.io/kubernetes/pkg/apis/core/v1"
+ 	"k8s.io/kubernetes/pkg/kubelet/util/manager"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ 
+ 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+ 	"k8s.io/apimachinery/pkg/runtime"
+@@ -138,11 +139,19 @@
+ //     referenced objects that aren't referenced from other registered pods
+ //   - every GetObject() returns a value from local cache propagated via watches
+ func NewWatchingSecretManager(kubeClient clientset.Interface, resyncInterval time.Duration) Manager {
++	return NewWatchingSecretManagerWithContext(context.Background(), kubeClient, resyncInterval)
++}
++
++// NewWatchingSecretManagerWithContext scopes watches to a managed kubelet run.
++func NewWatchingSecretManagerWithContext(ctx context.Context, kubeClient clientset.Interface, resyncInterval time.Duration) Manager {
++	if !runlifecycle.IsRunManaged(ctx) {
++		ctx = context.TODO()
++	}
+ 	listSecret := func(namespace string, opts metav1.ListOptions) (runtime.Object, error) {
+-		return kubeClient.CoreV1().Secrets(namespace).List(context.TODO(), opts)
++		return kubeClient.CoreV1().Secrets(namespace).List(ctx, opts)
+ 	}
+ 	watchSecret := func(namespace string, opts metav1.ListOptions) (watch.Interface, error) {
+-		return kubeClient.CoreV1().Secrets(namespace).Watch(context.TODO(), opts)
++		return kubeClient.CoreV1().Secrets(namespace).Watch(ctx, opts)
+ 	}
+ 	newSecret := func() runtime.Object {
+ 		return &v1.Secret{}
+@@ -158,6 +167,6 @@
+ 	}
+ 	gr := corev1.Resource("secret")
+ 	return &secretManager{
+-		manager: manager.NewWatchBasedManager(listSecret, watchSecret, newSecret, isImmutable, listWatcherWithWatchListSemanticsWrapper, gr, resyncInterval, getSecretNames),
++		manager: manager.NewWatchBasedManagerWithContext(ctx, listSecret, watchSecret, newSecret, isImmutable, listWatcherWithWatchListSemanticsWrapper, gr, resyncInterval, getSecretNames),
+ 	}
+ }
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/server/stats/fs_resource_analyzer.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/server/stats/fs_resource_analyzer.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/server/stats/fs_resource_analyzer.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/server/stats/fs_resource_analyzer.go
+@@ -27,6 +27,7 @@
+ 	"k8s.io/client-go/tools/record"
+ 
+ 	"k8s.io/klog/v2"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ )
+ 
+ type statCache map[types.UID]*volumeStatCalculator
+@@ -67,19 +68,24 @@
+ 			return
+ 		}
+ 		logger.Info("Starting FS ResourceAnalyzer")
+-		go wait.Forever(func() { s.updateCachedPodVolumeStats(logger) }, s.calcPeriod)
++		if !runlifecycle.IsRunManaged(ctx) {
++			ctx = context.WithoutCancel(ctx)
++		}
++		runlifecycle.GoForRun(ctx, func() {
++			wait.UntilWithContext(ctx, s.updateCachedPodVolumeStats, s.calcPeriod)
++		})
+ 	})
+ }
+ 
+ // updateCachedPodVolumeStats calculates and caches the PodVolumeStats for every Pod known to the kubelet.
+-func (s *fsResourceAnalyzer) updateCachedPodVolumeStats(logger klog.Logger) {
++func (s *fsResourceAnalyzer) updateCachedPodVolumeStats(ctx context.Context) {
+ 	oldCache := s.cachedVolumeStats.Load().(statCache)
+ 	newCache := make(statCache)
+ 
+ 	// Copy existing entries to new map, creating/starting new entries for pods missing from the cache
+ 	for _, pod := range s.statsProvider.GetPods() {
+ 		if value, found := oldCache[pod.GetUID()]; !found {
+-			newCache[pod.GetUID()] = newVolumeStatCalculator(s.statsProvider, s.calcPeriod, pod, s.eventRecorder).StartOnce(logger)
++			newCache[pod.GetUID()] = newVolumeStatCalculator(s.statsProvider, s.calcPeriod, pod, s.eventRecorder).startWithContext(ctx)
+ 		} else {
+ 			newCache[pod.GetUID()] = value
+ 		}
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/server/stats/volume_stat_calculator.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/server/stats/volume_stat_calculator.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/server/stats/volume_stat_calculator.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/server/stats/volume_stat_calculator.go
+@@ -17,6 +17,7 @@
+ package stats
+ 
+ import (
++	"context"
+ 	"fmt"
+ 	"sync"
+ 	"sync/atomic"
+@@ -28,6 +29,7 @@
+ 	"k8s.io/component-helpers/storage/ephemeral"
+ 	"k8s.io/klog/v2"
+ 	stats "k8s.io/kubelet/pkg/apis/stats/v1alpha1"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ 	"k8s.io/kubernetes/pkg/volume"
+ 	"k8s.io/kubernetes/pkg/volume/util"
+ 	utiltrace "k8s.io/utils/trace"
+@@ -65,10 +67,19 @@
+ 
+ // StartOnce starts pod volume calc that will occur periodically in the background until s.StopOnce is called
+ func (s *volumeStatCalculator) StartOnce(logger klog.Logger) *volumeStatCalculator {
++	return s.startWithContext(klog.NewContext(context.Background(), logger))
++}
++
++func (s *volumeStatCalculator) startWithContext(ctx context.Context) *volumeStatCalculator {
+ 	s.startO.Do(func() {
+-		go wait.JitterUntil(func() {
+-			s.calcAndStoreStats(logger)
+-		}, s.jitterPeriod, 1.0, true, s.stopChannel)
++		logger := klog.FromContext(ctx)
++		runlifecycle.GoForRun(ctx, func() {
++			if runlifecycle.IsRunManaged(ctx) {
++				stop := context.AfterFunc(ctx, func() { s.StopOnce() })
++				defer stop()
++			}
++			wait.JitterUntil(func() { s.calcAndStoreStats(logger) }, s.jitterPeriod, 1.0, true, s.stopChannel)
++		})
+ 	})
+ 	return s
+ }
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/status/status_manager.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/status/status_manager.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/status/status_manager.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/status/status_manager.go
+@@ -44,6 +44,7 @@
+ 	"k8s.io/kubernetes/pkg/kubelet/metrics"
+ 	kubetypes "k8s.io/kubernetes/pkg/kubelet/types"
+ 	kubeutil "k8s.io/kubernetes/pkg/kubelet/util"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ 	statusutil "k8s.io/kubernetes/pkg/util/pod"
+ 	volumeutil "k8s.io/kubernetes/pkg/volume/util"
+ )
+@@ -282,22 +283,29 @@
+ 
+ 	logger.Info("Starting to sync pod status with apiserver")
+ 
+-	//nolint:staticcheck // SA1015 Ticker can leak since this is only called once and doesn't handle termination.
+-	syncTicker := time.NewTicker(syncPeriod).C
+-
++	var stop <-chan struct{}
++	if runlifecycle.IsRunManaged(ctx) {
++		stop = ctx.Done()
++	}
+ 	// syncPod and syncBatch share the same go routine to avoid sync races.
+-	go wait.Forever(func() {
+-		for {
+-			select {
+-			case <-m.podStatusChannel:
+-				logger.V(4).Info("Syncing updated statuses")
+-				m.syncBatch(ctx, false)
+-			case <-syncTicker:
+-				logger.V(4).Info("Syncing all statuses")
+-				m.syncBatch(ctx, true)
+-			}
+-		}
+-	}, 0)
++	runlifecycle.GoForRun(ctx, func() {
++		syncTicker := time.NewTicker(syncPeriod)
++		defer syncTicker.Stop()
++		wait.Until(func() {
++			for {
++				select {
++				case <-stop:
++					return
++				case <-m.podStatusChannel:
++					logger.V(4).Info("Syncing updated statuses")
++					m.syncBatch(ctx, false)
++				case <-syncTicker.C:
++					logger.V(4).Info("Syncing all statuses")
++					m.syncBatch(ctx, true)
++				}
++			}
++		}, 0, stop)
++	})
+ }
+ 
+ func (m *manager) AddPodUpdateNotifier(notifier PodUpdateNotifier) {
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/token/token_manager.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/token/token_manager.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/token/token_manager.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/token/token_manager.go
+@@ -34,6 +34,7 @@
+ 	clientset "k8s.io/client-go/kubernetes"
+ 	"k8s.io/klog/v2"
+ 	"k8s.io/utils/clock"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ )
+ 
+ const (
+@@ -44,6 +45,14 @@
+ 
+ // NewManager returns a new token manager.
+ func NewManager(c clientset.Interface) *Manager {
++	return NewManagerWithContext(context.Background(), c)
++}
++
++// NewManagerWithContext creates a token manager scoped to a managed kubelet run.
++func NewManagerWithContext(ctx context.Context, c clientset.Interface) *Manager {
++	if !runlifecycle.IsRunManaged(ctx) {
++		ctx = context.TODO()
++	}
+ 	// check whether the server supports token requests so we can give a more helpful error message
+ 	supported := false
+ 	once := &sync.Once{}
+@@ -68,7 +77,7 @@
+ 			if c == nil {
+ 				return nil, errors.New("cannot use TokenManager when kubelet is in standalone mode")
+ 			}
+-			tokenRequest, err := c.CoreV1().ServiceAccounts(namespace).CreateToken(context.TODO(), name, tr, metav1.CreateOptions{})
++			tokenRequest, err := c.CoreV1().ServiceAccounts(namespace).CreateToken(ctx, name, tr, metav1.CreateOptions{})
+ 			if apierrors.IsNotFound(err) && !tokenRequestsSupported() {
+ 				return nil, fmt.Errorf("the API server does not have TokenRequest endpoints enabled")
+ 			}
+@@ -77,7 +86,7 @@
+ 		cache: make(map[string]*authenticationv1.TokenRequest),
+ 		clock: clock.RealClock{},
+ 	}
+-	go wait.Forever(m.cleanup, gcPeriod)
++	runlifecycle.GoForRun(ctx, func() { wait.Until(m.cleanup, gcPeriod, ctx.Done()) })
+ 	return m
+ }
+ 
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/util/manager/watch_based_manager.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/util/manager/watch_based_manager.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/util/manager/watch_based_manager.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/util/manager/watch_based_manager.go
+@@ -37,6 +37,7 @@
+ 	"k8s.io/apimachinery/pkg/util/wait"
+ 	"k8s.io/apimachinery/pkg/watch"
+ 	"k8s.io/utils/clock"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ )
+ 
+ type listObjectFunc func(string, metav1.ListOptions) (runtime.Object, error)
+@@ -54,8 +55,8 @@
+ 
+ 	hasSynced func() (bool, error)
+ 
+-	// waitGroup is used to ensure that there won't be two concurrent calls to reflector.Run
+-	waitGroup sync.WaitGroup
++	// reflectorLock serializes successive runs of this reflector.
++	reflectorLock sync.Mutex
+ 
+ 	// lock is to ensure the access and modify of lastAccessTime, stopped, and immutable are thread safety,
+ 	// and protecting from closing stopCh multiple times.
+@@ -109,7 +110,7 @@
+ 	return false
+ }
+ 
+-func (i *objectCacheItem) restartReflectorIfNeeded() {
++func (i *objectCacheItem) restartReflectorIfNeeded(ctx context.Context) {
+ 	i.lock.Lock()
+ 	defer i.lock.Unlock()
+ 	if i.immutable || !i.stopped {
+@@ -117,14 +118,16 @@
+ 	}
+ 	i.stopCh = make(chan struct{})
+ 	i.stopped = false
+-	go i.startReflector()
+-}
+-
+-func (i *objectCacheItem) startReflector() {
+-	i.waitGroup.Wait()
+-	i.waitGroup.Add(1)
+-	defer i.waitGroup.Done()
+-	i.reflector.Run(i.stopCh)
++	i.startReflector(ctx)
++}
++
++func (i *objectCacheItem) startReflector(ctx context.Context) {
++	stop := i.stopCh
++	runlifecycle.GoForRun(ctx, func() {
++		i.reflectorLock.Lock()
++		defer i.reflectorLock.Unlock()
++		i.reflector.Run(stop)
++	})
+ }
+ 
+ // cacheStore is in order to rewrite Replace function to mark initialized flag
+@@ -160,6 +163,7 @@
+ // objectCache is a local cache of objects propagated via
+ // individual watches.
+ type objectCache struct {
++	ctx                                      context.Context
+ 	listObject                               listObjectFunc
+ 	watchObject                              watchObjectFunc
+ 	newObject                                newObjectFunc
+@@ -187,6 +191,20 @@
+ 	clock clock.Clock,
+ 	maxIdleTime time.Duration,
+ 	stopCh <-chan struct{}) Store {
++	return newObjectCache(context.Background(), listObject, watchObject, newObject, isImmutable, listWatcherWithWatchListSemanticsWrapper, groupResource, clock, maxIdleTime, stopCh)
++}
++
++func newObjectCache(
++	ctx context.Context,
++	listObject listObjectFunc,
++	watchObject watchObjectFunc,
++	newObject newObjectFunc,
++	isImmutable isImmutableFunc,
++	listWatcherWithWatchListSemanticsWrapper listWatcherWithWatchListSemanticsWrapperFunc,
++	groupResource schema.GroupResource,
++	clock clock.Clock,
++	maxIdleTime time.Duration,
++	stopCh <-chan struct{}) Store {
+ 
+ 	if maxIdleTime < minIdleTime {
+ 		maxIdleTime = minIdleTime
+@@ -202,10 +220,11 @@
+ 		clock:                                    clock,
+ 		maxIdleTime:                              maxIdleTime,
+ 		items:                                    make(map[objectKey]*objectCacheItem),
+-	}
+-
+-	go wait.Until(store.startRecycleIdleWatch, time.Minute, stopCh)
+-	go store.shutdownWhenStopped(stopCh)
++		ctx:                                      ctx,
++	}
++
++	runlifecycle.GoForRun(ctx, func() { wait.Until(store.startRecycleIdleWatch, time.Minute, stopCh) })
++	runlifecycle.GoForRun(ctx, func() { store.shutdownWhenStopped(stopCh) })
+ 	return store
+ }
+ 
+@@ -251,7 +270,7 @@
+ 
+ 	// Don't start reflector if Kubelet is already shutting down.
+ 	if !c.stopped {
+-		go item.startReflector()
++		item.startReflector(c.ctx)
+ 	}
+ 	return item
+ }
+@@ -301,12 +320,6 @@
+ 	return name
+ }
+ 
+-func (c *objectCache) isStopped() bool {
+-	c.lock.RLock()
+-	defer c.lock.RUnlock()
+-	return c.stopped
+-}
+-
+ func (c *objectCache) Get(namespace, name string) (runtime.Object, error) {
+ 	key := objectKey{namespace: namespace, name: name}
+ 
+@@ -322,9 +335,11 @@
+ 	item.setLastAccessTime(c.clock.Now())
+ 
+ 	// Don't restart reflector if Kubelet is already shutting down.
+-	if !c.isStopped() {
+-		item.restartReflectorIfNeeded()
+-	}
++	c.lock.RLock()
++	if !c.stopped {
++		item.restartReflectorIfNeeded(c.ctx)
++	}
++	c.lock.RUnlock()
+ 	if err := wait.PollImmediate(10*time.Millisecond, time.Second, item.hasSynced); err != nil {
+ 		return nil, fmt.Errorf("failed to sync %s cache: %v", c.groupResource.String(), err)
+ 	}
+@@ -401,6 +416,20 @@
+ 	groupResource schema.GroupResource,
+ 	resyncInterval time.Duration,
+ 	getReferencedObjects func(*v1.Pod) sets.Set[string]) Manager {
++	return NewWatchBasedManagerWithContext(context.Background(), listObject, watchObject, newObject, isImmutable, listWatcherWithWatchListSemanticsWrapper, groupResource, resyncInterval, getReferencedObjects)
++}
++
++// NewWatchBasedManagerWithContext scopes cache workers to the managed kubelet run.
++func NewWatchBasedManagerWithContext(
++	ctx context.Context,
++	listObject listObjectFunc,
++	watchObject watchObjectFunc,
++	newObject newObjectFunc,
++	isImmutable isImmutableFunc,
++	listWatcherWithWatchListSemanticsWrapper listWatcherWithWatchListSemanticsWrapperFunc,
++	groupResource schema.GroupResource,
++	resyncInterval time.Duration,
++	getReferencedObjects func(*v1.Pod) sets.Set[string]) Manager {
+ 
+ 	// If a configmap/secret is used as a volume, the volumeManager will visit the objectCacheItem every resyncInterval cycle,
+ 	// We just want to stop the objectCacheItem referenced by environment variables,
+@@ -408,7 +437,10 @@
+ 	// We currently set it to 5 times.
+ 	maxIdleTime := resyncInterval * 5
+ 
+-	// TODO propagate stopCh from the higher level.
+-	objectStore := NewObjectCache(listObject, watchObject, newObject, isImmutable, listWatcherWithWatchListSemanticsWrapper, groupResource, clock.RealClock{}, maxIdleTime, wait.NeverStop)
++	stop := wait.NeverStop
++	if runlifecycle.IsRunManaged(ctx) {
++		stop = ctx.Done()
++	}
++	objectStore := newObjectCache(ctx, listObject, watchObject, newObject, isImmutable, listWatcherWithWatchListSemanticsWrapper, groupResource, clock.RealClock{}, maxIdleTime, stop)
+ 	return NewCacheBasedManager(objectStore, getReferencedObjects)
+ }
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/volume_host.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/volume_host.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/volume_host.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/volume_host.go
+@@ -39,6 +39,7 @@
+ 	"k8s.io/kubernetes/pkg/kubelet/podcertificate"
+ 	"k8s.io/kubernetes/pkg/kubelet/secret"
+ 	"k8s.io/kubernetes/pkg/kubelet/token"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ 	"k8s.io/kubernetes/pkg/volume"
+ 	"k8s.io/kubernetes/pkg/volume/util"
+ 	"k8s.io/kubernetes/pkg/volume/util/hostutil"
+@@ -120,6 +121,11 @@
+ 	csiDriversSynced          cache.InformerSynced
+ }
+ 
++// KubeletRunContext returns the context owning this host's background work.
++func (kvh *kubeletVolumeHost) KubeletRunContext() context.Context {
++	return kvh.kubelet.runCtx
++}
++
+ func (kvh *kubeletVolumeHost) SetKubeletError(err error) {
+ 	kvh.kubelet.runtimeState.setStorageState(err)
+ }
+@@ -183,7 +189,11 @@
+ 	}
+ 
+ 	synced := []cache.InformerSynced{kvh.csiDriversSynced}
+-	if !cache.WaitForCacheSync(wait.NeverStop, synced...) {
++	stop := wait.NeverStop
++	if ctx := kvh.KubeletRunContext(); ctx != nil && runlifecycle.IsRunManaged(ctx) {
++		stop = ctx.Done()
++	}
++	if !cache.WaitForCacheSync(stop, synced...) {
+ 		logger.Info("Failed to wait for cache sync for CSIDriverLister")
+ 		return fmt.Errorf("failed to wait for cache sync for CSIDriverLister")
+ 	}
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/volumemanager/metrics/metrics.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/volumemanager/metrics/metrics.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/volumemanager/metrics/metrics.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/volumemanager/metrics/metrics.go
+@@ -17,10 +17,13 @@
+ package metrics
+ 
+ import (
++	"context"
+ 	"sync"
+ 
+ 	"k8s.io/component-base/metrics"
+ 	"k8s.io/component-base/metrics/legacyregistry"
++	kubeletmetrics "k8s.io/kubernetes/pkg/kubelet/metrics"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ 	"k8s.io/kubernetes/pkg/kubelet/volumemanager/cache"
+ 	"k8s.io/kubernetes/pkg/volume"
+ 	volumeutil "k8s.io/kubernetes/pkg/volume/util"
+@@ -38,7 +41,8 @@
+ )
+ 
+ var (
+-	registerMetrics sync.Once
++	registerMetrics          sync.Once
++	registerOperationMetrics sync.Once
+ 
+ 	totalVolumesDesc = metrics.NewDesc(
+ 		volumeManagerTotalVolumes,
+@@ -93,8 +97,19 @@
+ 
+ // Register registers Volume Manager metrics.
+ func Register(asw cache.ActualStateOfWorld, dsw cache.DesiredStateOfWorld, pluginMgr *volume.VolumePluginMgr) {
+-	registerMetrics.Do(func() {
+-		legacyregistry.CustomMustRegister(&totalVolumesCollector{asw: asw, dsw: dsw, pluginMgr: pluginMgr})
++	RegisterWithContext(context.Background(), asw, dsw, pluginMgr)
++}
++
++// RegisterWithContext scopes instance collectors to a managed kubelet run.
++func RegisterWithContext(ctx context.Context, asw cache.ActualStateOfWorld, dsw cache.DesiredStateOfWorld, pluginMgr *volume.VolumePluginMgr) {
++	if runlifecycle.IsRunManaged(ctx) {
++		kubeletmetrics.RegisterRunCollectors(ctx, &totalVolumesCollector{asw: asw, dsw: dsw, pluginMgr: pluginMgr})
++	} else {
++		registerMetrics.Do(func() {
++			legacyregistry.CustomMustRegister(&totalVolumesCollector{asw: asw, dsw: dsw, pluginMgr: pluginMgr})
++		})
++	}
++	registerOperationMetrics.Do(func() {
+ 		legacyregistry.MustRegister(ReconstructVolumeOperationsTotal)
+ 		legacyregistry.MustRegister(ReconstructVolumeOperationsErrorsTotal)
+ 		legacyregistry.MustRegister(ForceCleanedFailedVolumeOperationsTotal)
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/volumemanager/volume_manager.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/volumemanager/volume_manager.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/volumemanager/volume_manager.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/volumemanager/volume_manager.go
+@@ -42,6 +42,7 @@
+ 	"k8s.io/kubernetes/pkg/features"
+ 	"k8s.io/kubernetes/pkg/kubelet/config"
+ 	"k8s.io/kubernetes/pkg/kubelet/container"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ 	"k8s.io/kubernetes/pkg/kubelet/volumemanager/cache"
+ 	"k8s.io/kubernetes/pkg/kubelet/volumemanager/metrics"
+ 	"k8s.io/kubernetes/pkg/kubelet/volumemanager/populator"
+@@ -204,16 +205,18 @@
+ 	volumeHealthProbeInterval time.Duration) VolumeManager {
+ 
+ 	seLinuxTranslator := util.NewSELinuxLabelTranslator()
++	executor, waitForOperations := operationexecutor.NewOperationExecutorWithWait(operationexecutor.NewOperationGenerator(
++		kubeClient,
++		volumePluginMgr,
++		recorder,
++		blockVolumePathHandler))
+ 	vm := &volumeManager{
+ 		kubeClient:          kubeClient,
+ 		volumePluginMgr:     volumePluginMgr,
+ 		desiredStateOfWorld: cache.NewDesiredStateOfWorld(volumePluginMgr, seLinuxTranslator),
+ 		actualStateOfWorld:  cache.NewActualStateOfWorld(nodeName, volumePluginMgr),
+-		operationExecutor: operationexecutor.NewOperationExecutor(operationexecutor.NewOperationGenerator(
+-			kubeClient,
+-			volumePluginMgr,
+-			recorder,
+-			blockVolumePathHandler)),
++		operationExecutor:  executor,
++		waitForOperations:  waitForOperations,
+ 	}
+ 
+ 	intreeToCSITranslator := csitrans.New()
+@@ -283,6 +286,7 @@
+ 	// operationExecutor is used to start asynchronous attach, detach, mount,
+ 	// and unmount operations.
+ 	operationExecutor operationexecutor.OperationExecutor
++	waitForOperations func()
+ 
+ 	// reconciler runs an asynchronous periodic loop to reconcile the
+ 	// desiredStateOfWorld with the actualStateOfWorld by triggering attach,
+@@ -322,20 +326,32 @@
+ 
+ 	if vm.kubeClient != nil {
+ 		// start informer for CSIDriver
+-		go vm.volumePluginMgr.Run(ctx.Done())
+-	}
+-
+-	go vm.desiredStateOfWorldPopulator.Run(ctx, sourcesReady)
++		runlifecycle.GoForRun(ctx, func() {
++			if runlifecycle.IsRunManaged(ctx) {
++				if host, ok := vm.volumePluginMgr.Host.(volume.KubeletVolumeHost); ok {
++					runlifecycle.CleanupAfterRun(ctx, host.GetInformerFactory().Shutdown)
++				}
++			}
++			vm.volumePluginMgr.Run(ctx.Done())
++		})
++	}
++
++	runlifecycle.GoForRun(ctx, func() { vm.desiredStateOfWorldPopulator.Run(ctx, sourcesReady) })
+ 	logger.V(2).Info("The desired_state_of_world populator starts")
+ 
+ 	logger.Info("Starting Kubelet Volume Manager")
+-	go vm.reconciler.Run(ctx, ctx.Done())
++	runlifecycle.GoForRun(ctx, func() {
++		if runlifecycle.IsRunManaged(ctx) {
++			defer vm.waitForOperations()
++		}
++		vm.reconciler.Run(ctx, ctx.Done())
++	})
+ 
+ 	if vm.volumeHealthManager != nil {
+-		go vm.volumeHealthManager.Run(ctx)
+-	}
+-
+-	metrics.Register(vm.actualStateOfWorld, vm.desiredStateOfWorld, vm.volumePluginMgr)
++		runlifecycle.GoForRun(ctx, func() { vm.volumeHealthManager.Run(ctx) })
++	}
++
++	metrics.RegisterWithContext(ctx, vm.actualStateOfWorld, vm.desiredStateOfWorld, vm.volumePluginMgr)
+ 
+ 	<-ctx.Done()
+ 	logger.Info("Shutting down Kubelet Volume Manager")
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/volumemanager/volumehealth/manager.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/volumemanager/volumehealth/manager.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/volumemanager/volumehealth/manager.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/volumemanager/volumehealth/manager.go
+@@ -26,6 +26,7 @@
+ 	"k8s.io/apimachinery/pkg/types"
+ 	"k8s.io/apimachinery/pkg/util/wait"
+ 	"k8s.io/klog/v2"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ 	"k8s.io/kubernetes/pkg/kubelet/volumemanager/cache"
+ 	"k8s.io/kubernetes/pkg/volume/csi"
+ )
+@@ -89,7 +90,7 @@
+ 	registerHealthMetrics()
+ 	logger := klog.FromContext(ctx)
+ 	logger.Info("Starting CSI volume health manager", "probeInterval", m.probeInterval)
+-	go wait.UntilWithContext(ctx, m.reconcile, m.probeInterval)
++	runlifecycle.GoForRun(ctx, func() { wait.UntilWithContext(ctx, m.reconcile, m.probeInterval) })
+ 	<-ctx.Done()
+ 	logger.Info("Shutting down CSI volume health manager")
+ }
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/watchdog/watchdog_linux.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/watchdog/watchdog_linux.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/watchdog/watchdog_linux.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/watchdog/watchdog_linux.go
+@@ -29,6 +29,7 @@
+ 	"k8s.io/apimachinery/pkg/util/wait"
+ 	"k8s.io/apiserver/pkg/server/healthz"
+ 	"k8s.io/klog/v2"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ )
+ 
+ // WatchdogClient defines the interface for interacting with the systemd watchdog.
+@@ -139,29 +140,31 @@
+ 	}
+ 	logger.Info("Starting systemd watchdog with interval", "interval", hc.interval)
+ 
+-	go wait.UntilWithContext(ctx, func(ctx context.Context) {
+-		if err := hc.doCheck(); err != nil {
+-			logger.Error(err, "Do not notify watchdog this iteration as the kubelet is reportedly not healthy")
+-			return
+-		}
+-
+-		err := wait.ExponentialBackoffWithContext(ctx, hc.retryBackoff, func(_ context.Context) (bool, error) {
+-			ack, err := hc.watchdog.SdNotify(false)
+-			if err != nil {
+-				logger.V(5).Info("Failed to notify systemd watchdog, retrying", "error", err)
+-				return false, nil
+-			}
+-			if !ack {
+-				return false, fmt.Errorf("failed to notify systemd watchdog, notification not supported - (i.e. NOTIFY_SOCKET is unset)")
++	runlifecycle.GoForRun(ctx, func() {
++		wait.UntilWithContext(ctx, func(ctx context.Context) {
++			if err := hc.doCheck(); err != nil {
++				logger.Error(err, "Do not notify watchdog this iteration as the kubelet is reportedly not healthy")
++				return
+ 			}
+ 
+-			logger.V(5).Info("Watchdog plugin notified", "acknowledgment", ack, "state", daemon.SdNotifyWatchdog)
+-			return true, nil
+-		})
+-		if err != nil {
+-			logger.Error(err, "Failed to notify watchdog")
+-		}
+-	}, hc.interval)
++			err := wait.ExponentialBackoffWithContext(ctx, hc.retryBackoff, func(_ context.Context) (bool, error) {
++				ack, err := hc.watchdog.SdNotify(false)
++				if err != nil {
++					logger.V(5).Info("Failed to notify systemd watchdog, retrying", "error", err)
++					return false, nil
++				}
++				if !ack {
++					return false, fmt.Errorf("failed to notify systemd watchdog, notification not supported - (i.e. NOTIFY_SOCKET is unset)")
++				}
++
++				logger.V(5).Info("Watchdog plugin notified", "acknowledgment", ack, "state", daemon.SdNotifyWatchdog)
++				return true, nil
++			})
++			if err != nil {
++				logger.Error(err, "Failed to notify watchdog")
++			}
++		}, hc.interval)
++	})
+ }
+ 
+ func (hc *healthChecker) doCheck() error {
+diff --git a/deps/github.com/openshift/kubernetes/pkg/volume/csi/csi_node_updater.go b/deps/github.com/openshift/kubernetes/pkg/volume/csi/csi_node_updater.go
+--- a/deps/github.com/openshift/kubernetes/pkg/volume/csi/csi_node_updater.go
++++ b/deps/github.com/openshift/kubernetes/pkg/volume/csi/csi_node_updater.go
+@@ -17,6 +17,7 @@
+ package csi
+ 
+ import (
++	"context"
+ 	"fmt"
+ 	"sync"
+ 	"time"
+@@ -24,12 +25,15 @@
+ 	v1 "k8s.io/api/storage/v1"
+ 	"k8s.io/client-go/tools/cache"
+ 	"k8s.io/klog/v2"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ )
+ 
+ // csiNodeUpdater watches for changes to CSIDriver objects and manages the lifecycle
+ // of per-driver goroutines that periodically update CSINodeDriver.Allocatable information
+ // based on the NodeAllocatableUpdatePeriodSeconds setting.
+ type csiNodeUpdater struct {
++	ctx context.Context
++
+ 	// Informer for CSIDriver objects
+ 	driverInformer cache.SharedIndexInformer
+ 
+@@ -46,6 +50,7 @@
+ 		return nil, fmt.Errorf("driverInformer must not be nil")
+ 	}
+ 	return &csiNodeUpdater{
++		ctx:            context.Background(),
+ 		driverInformer: driverInformer,
+ 		driverUpdaters: sync.Map{},
+ 	}, nil
+@@ -153,7 +158,7 @@
+ 	}
+ 
+ 	// Start the periodic update goroutine.
+-	go u.runPeriodicUpdate(driverName, period, newStopCh)
++	runlifecycle.GoForRun(u.ctx, func() { u.runPeriodicUpdate(driverName, period, newStopCh) })
+ }
+ 
+ // unregisterDriver stops any running periodic update goroutine for the given driver.
+@@ -173,8 +178,10 @@
+ 	klog.V(7).InfoS("Starting periodic updates for driver", "driver", driverName, "period", period)
+ 	for {
+ 		select {
++		case <-u.ctx.Done():
++			return
+ 		case <-ticker.C:
+-			if err := updateCSIDriver(driverName); err != nil {
++			if err := updateCSIDriver(u.ctx, driverName); err != nil {
+ 				klog.ErrorS(err, "Failed to update CSIDriver", "driver", driverName)
+ 			}
+ 		case <-stopCh:
+diff --git a/deps/github.com/openshift/kubernetes/pkg/volume/csi/csi_plugin.go b/deps/github.com/openshift/kubernetes/pkg/volume/csi/csi_plugin.go
+--- a/deps/github.com/openshift/kubernetes/pkg/volume/csi/csi_plugin.go
++++ b/deps/github.com/openshift/kubernetes/pkg/volume/csi/csi_plugin.go
+@@ -44,6 +44,7 @@
+ 	csitranslationplugins "k8s.io/csi-translation-lib/plugins"
+ 	"k8s.io/kubernetes/pkg/features"
+ 	"k8s.io/kubernetes/pkg/kubelet/util"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ 	"k8s.io/kubernetes/pkg/volume"
+ 	"k8s.io/kubernetes/pkg/volume/csi/nodeinfomanager"
+ 	volumetypes "k8s.io/kubernetes/pkg/volume/util/types"
+@@ -169,13 +170,13 @@
+ 	return nil
+ }
+ 
+-func updateCSIDriver(pluginName string) error {
++func updateCSIDriver(ctx context.Context, pluginName string) error {
+ 	csi, err := newCsiDriverClient(csiDriverName(pluginName))
+ 	if err != nil {
+ 		return fmt.Errorf("failed to create CSI client for driver %q: %w", pluginName, err)
+ 	}
+ 
+-	ctx, cancel := context.WithTimeout(context.Background(), csiTimeout)
++	ctx, cancel := context.WithTimeout(ctx, csiTimeout)
+ 	defer cancel()
+ 
+ 	driverNodeID, maxVolumePerNode, accessibleTopology, err := csi.NodeGetInfo(ctx)
+@@ -223,7 +224,7 @@
+ 
+ 	if isResourceExhaustError(attachment) {
+ 		klog.V(4).InfoS("Detected ResourceExhausted error for volume", "pluginName", pluginName, "volumeHandle", volumeHandle)
+-		if err := updateCSIDriver(pluginName); err != nil {
++		if err := updateCSIDriver(ctx, pluginName); err != nil {
+ 			klog.ErrorS(err, "Failed to update CSIDriver", "pluginName", pluginName)
+ 		}
+ 		return true
+@@ -361,7 +362,7 @@
+ 	return nil
+ }
+ 
+-func initializeCSINode(host volume.VolumeHost, csiDriverInformer cache.SharedIndexInformer, nim nodeinfomanager.Interface) error {
++func initializeCSINode(host volume.VolumeHost, csiDriverInformer cache.SharedIndexInformer, nodeInfoManager nodeinfomanager.Interface) error {
+ 	kvh, ok := host.(volume.KubeletVolumeHost)
+ 	if !ok {
+ 		klog.V(4).Info("Cast from VolumeHost to KubeletVolumeHost failed. Skipping CSINode initialization, not running on kubelet")
+@@ -374,15 +375,32 @@
+ 		return nil
+ 	}
+ 
++	ctx := context.Background()
++	if host, ok := kvh.(interface{ KubeletRunContext() context.Context }); ok {
++		if runCtx := host.KubeletRunContext(); runCtx != nil && runlifecycle.IsRunManaged(runCtx) {
++			ctx = runCtx
++			runlifecycle.CleanupAfterRun(ctx, func() {
++				csiDrivers.Clear()
++				csiNodeUpdaterVar = nil
++				nim = nil
++			})
++		}
++	}
+ 	kvh.SetKubeletError(errors.New("CSINode is not yet initialized"))
+ 
+-	go func() {
++	runlifecycle.GoForRun(ctx, func() {
+ 		defer utilruntime.HandleCrash()
+ 
+ 		// First wait indefinitely to talk to Kube APIServer
+ 		nodeName := host.GetNodeName()
+-		err := waitForAPIServerForever(kubeClient, nodeName)
++		err := waitForAPIServerForever(ctx, kubeClient, nodeName)
+ 		if err != nil {
++			if runlifecycle.IsRunManaged(ctx) {
++				if ctx.Err() == nil {
++					runlifecycle.FailRun(ctx, fmt.Errorf("failed to initialize CSINode while waiting for API server: %w", err))
++				}
++				return
++			}
+ 			klog.Fatalf("Failed to initialize CSINode while waiting for API server to report ok: %v", err)
+ 		}
+ 
+@@ -394,9 +412,9 @@
+ 			Factor:   8.0,
+ 			Jitter:   0.1,
+ 		}
+-		err = wait.ExponentialBackoff(initBackoff, func() (bool, error) {
++		err = wait.ExponentialBackoffWithContext(ctx, initBackoff, func(context.Context) (bool, error) {
+ 			klog.V(4).Infof("Initializing migrated drivers on CSINode")
+-			err := nim.InitializeCSINodeWithAnnotation()
++			err := nodeInfoManager.InitializeCSINodeWithAnnotation()
+ 			if err != nil {
+ 				kvh.SetKubeletError(fmt.Errorf("failed to initialize CSINode: %v", err))
+ 				klog.Errorf("Failed to initialize CSINode: %v", err)
+@@ -413,9 +431,15 @@
+ 			// using CSI for all Migrated volume plugins. Then all the CSINode initialization
+ 			// code can be dropped from Kubelet.
+ 			// Kill the Kubelet process and allow it to restart to retry initialization
++			if runlifecycle.IsRunManaged(ctx) {
++				if ctx.Err() == nil {
++					runlifecycle.FailRun(ctx, fmt.Errorf("failed to initialize CSINode after retrying: %w", err))
++				}
++				return
++			}
+ 			klog.Fatalf("Failed to initialize CSINode after retrying: %v", err)
+ 		}
+-	}()
++	})
+ 
+ 	if utilfeature.DefaultFeatureGate.Enabled(features.MutableCSINodeAllocatableCount) && csiNodeUpdaterVar == nil {
+ 		if csiDriverInformer != nil {
+@@ -424,7 +448,9 @@
+ 			if err != nil {
+ 				klog.ErrorS(err, "Failed to create CSINodeUpdater")
+ 			} else {
+-				go csiNodeUpdaterVar.Run()
++				updater := csiNodeUpdaterVar
++				updater.ctx = ctx
++				runlifecycle.GoForRun(ctx, updater.Run)
+ 			}
+ 		}
+ 	}
+@@ -974,18 +1000,18 @@
+ 
+ // waitForAPIServerForever waits forever to get a CSINode instance as a proxy
+ // for a healthy APIServer
+-func waitForAPIServerForever(client clientset.Interface, nodeName types.NodeName) error {
++func waitForAPIServerForever(ctx context.Context, client clientset.Interface, nodeName types.NodeName) error {
+ 	var lastErr error
+ 	// Served object is discarded so no risk to have stale object with benefit to
+ 	// reduce the load on APIServer and etcd.
+ 	opts := meta.GetOptions{}
+ 	util.FromApiserverCache(&opts)
+-	err := wait.PollImmediateInfinite(time.Second, func() (bool, error) {
++	err := wait.PollUntilContextCancel(ctx, time.Second, true, func(ctx context.Context) (bool, error) {
+ 		// Get a CSINode from API server to make sure 1) kubelet can reach API server
+ 		// and 2) it has enough permissions. Kubelet may have restricted permissions
+ 		// when it's bootstrapping TLS.
+ 		// https://kubernetes.io/docs/reference/access-authn-authz/kubelet-tls-bootstrapping/
+-		_, lastErr = client.StorageV1().CSINodes().Get(context.TODO(), string(nodeName), opts)
++		_, lastErr = client.StorageV1().CSINodes().Get(ctx, string(nodeName), opts)
+ 		if lastErr == nil || apierrors.IsNotFound(lastErr) {
+ 			// API server contacted
+ 			return true, nil
+diff --git a/deps/github.com/openshift/kubernetes/pkg/volume/csi/nodeinfomanager/nodeinfomanager.go b/deps/github.com/openshift/kubernetes/pkg/volume/csi/nodeinfomanager/nodeinfomanager.go
+--- a/deps/github.com/openshift/kubernetes/pkg/volume/csi/nodeinfomanager/nodeinfomanager.go
++++ b/deps/github.com/openshift/kubernetes/pkg/volume/csi/nodeinfomanager/nodeinfomanager.go
+@@ -42,6 +42,7 @@
+ 	nodeutil "k8s.io/component-helpers/node/util"
+ 	"k8s.io/klog/v2"
+ 	"k8s.io/kubernetes/pkg/features"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ 	"k8s.io/kubernetes/pkg/volume"
+ )
+ 
+@@ -63,6 +64,8 @@
+ // nodeInfoManager contains necessary common dependencies to update node info on both
+ // the Node and CSINode objects.
+ type nodeInfoManager struct {
++	runCtx context.Context
++
+ 	nodeName        types.NodeName
+ 	nodeID          types.UID
+ 	volumeHost      volume.VolumeHost
+@@ -105,11 +108,25 @@
+ 	nodeName types.NodeName,
+ 	volumeHost volume.VolumeHost,
+ 	migratedPlugins map[string](func() bool)) Interface {
++	var runCtx context.Context
++	if host, ok := volumeHost.(interface{ KubeletRunContext() context.Context }); ok {
++		if ctx := host.KubeletRunContext(); ctx != nil && runlifecycle.IsRunManaged(ctx) {
++			runCtx = ctx
++		}
++	}
+ 	return &nodeInfoManager{
++		runCtx:          runCtx,
+ 		nodeName:        nodeName,
+ 		volumeHost:      volumeHost,
+ 		migratedPlugins: migratedPlugins,
+ 	}
++}
++
++func (nim *nodeInfoManager) runContext() context.Context {
++	if nim.runCtx != nil {
++		return nim.runCtx
++	}
++	return context.TODO()
+ }
+ 
+ // InstallCSIDriver updates the node ID annotation in the Node object and CSIDrivers field in the
+@@ -169,7 +186,7 @@
+ 
+ func (nim *nodeInfoManager) updateNode(updateFuncs ...nodeUpdateFunc) error {
+ 	var updateErrs []error
+-	err := wait.ExponentialBackoff(updateBackoff, func() (bool, error) {
++	err := wait.ExponentialBackoffWithContext(nim.runContext(), updateBackoff, func(context.Context) (bool, error) {
+ 		if err := nim.tryUpdateNode(updateFuncs...); err != nil {
+ 			updateErrs = append(updateErrs, err)
+ 			return false, nil
+@@ -200,7 +217,7 @@
+ 	}
+ 
+ 	nodeClient := kubeClient.CoreV1().Nodes()
+-	originalNode, err := nodeClient.Get(context.TODO(), string(nim.nodeName), metav1.GetOptions{})
++	originalNode, err := nodeClient.Get(nim.runContext(), string(nim.nodeName), metav1.GetOptions{})
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -376,7 +393,7 @@
+ 	}
+ 
+ 	var updateErrs []error
+-	err := wait.ExponentialBackoff(updateBackoff, func() (bool, error) {
++	err := wait.ExponentialBackoffWithContext(nim.runContext(), updateBackoff, func(context.Context) (bool, error) {
+ 		if err := nim.tryUpdateCSINode(csiKubeClient, driverName, driverNodeID, maxAttachLimit, topology); err != nil {
+ 			updateErrs = append(updateErrs, err)
+ 			return false, nil
+@@ -399,7 +416,7 @@
+ 	nim.lock.Lock()
+ 	defer nim.lock.Unlock()
+ 
+-	nodeInfo, err := csiKubeClient.StorageV1().CSINodes().Get(context.TODO(), string(nim.nodeName), metav1.GetOptions{})
++	nodeInfo, err := csiKubeClient.StorageV1().CSINodes().Get(nim.runContext(), string(nim.nodeName), metav1.GetOptions{})
+ 	if nodeInfo == nil || errors.IsNotFound(err) {
+ 		nodeInfo, err = nim.CreateCSINode()
+ 	}
+@@ -421,7 +438,7 @@
+ 	}
+ 
+ 	var lastErr error
+-	err := wait.ExponentialBackoff(updateBackoff, func() (bool, error) {
++	err := wait.ExponentialBackoffWithContext(nim.runContext(), updateBackoff, func(context.Context) (bool, error) {
+ 		if lastErr = nim.tryInitializeCSINodeWithAnnotation(csiKubeClient); lastErr != nil {
+ 			klog.V(2).Infof("Failed to publish CSINode: %v", lastErr)
+ 			return false, nil
+@@ -439,13 +456,13 @@
+ 	nim.lock.Lock()
+ 	defer nim.lock.Unlock()
+ 
+-	node, err := csiKubeClient.CoreV1().Nodes().Get(context.TODO(), string(nim.nodeName), metav1.GetOptions{})
++	node, err := csiKubeClient.CoreV1().Nodes().Get(nim.runContext(), string(nim.nodeName), metav1.GetOptions{})
+ 	if err != nil {
+ 		return err
+ 	}
+ 	nim.nodeID = node.UID
+ 
+-	nodeInfo, err := csiKubeClient.StorageV1().CSINodes().Get(context.TODO(), string(nim.nodeName), metav1.GetOptions{})
++	nodeInfo, err := csiKubeClient.StorageV1().CSINodes().Get(nim.runContext(), string(nim.nodeName), metav1.GetOptions{})
+ 	if nodeInfo == nil || errors.IsNotFound(err) {
+ 		// CreateCSINode will set the annotation
+ 		_, err = nim.CreateCSINode()
+@@ -461,7 +478,7 @@
+ 	annotationModified := setMigrationAnnotation(nim.migratedPlugins, nodeInfo)
+ 
+ 	if annotationModified {
+-		_, err := csiKubeClient.StorageV1().CSINodes().Update(context.TODO(), nodeInfo, metav1.UpdateOptions{})
++		_, err := csiKubeClient.StorageV1().CSINodes().Update(nim.runContext(), nodeInfo, metav1.UpdateOptions{})
+ 		return err
+ 	}
+ 	return nil
+@@ -532,7 +549,7 @@
+ 
+ 	setMigrationAnnotation(nim.migratedPlugins, nodeInfo)
+ 
+-	return csiKubeClient.StorageV1().CSINodes().Create(context.TODO(), nodeInfo, metav1.CreateOptions{})
++	return csiKubeClient.StorageV1().CSINodes().Create(nim.runContext(), nodeInfo, metav1.CreateOptions{})
+ }
+ 
+ func (nim *nodeInfoManager) DeleteCSINode() error {
+@@ -542,7 +559,7 @@
+ 		return fmt.Errorf("error getting CSI client")
+ 	}
+ 
+-	return csiKubeClient.StorageV1().CSINodes().Delete(context.TODO(), string(nim.nodeName), metav1.DeleteOptions{})
++	return csiKubeClient.StorageV1().CSINodes().Delete(nim.runContext(), string(nim.nodeName), metav1.DeleteOptions{})
+ }
+ 
+ func setMigrationAnnotation(migratedPlugins map[string](func() bool), nodeInfo *storagev1.CSINode) (modified bool) {
+@@ -652,7 +669,7 @@
+ 	newDriverSpecs = append(newDriverSpecs, driverSpec)
+ 	nodeInfo.Spec.Drivers = newDriverSpecs
+ 
+-	_, err := csiKubeClient.StorageV1().CSINodes().Update(context.TODO(), nodeInfo, metav1.UpdateOptions{})
++	_, err := csiKubeClient.StorageV1().CSINodes().Update(nim.runContext(), nodeInfo, metav1.UpdateOptions{})
+ 	return err
+ }
+ 
+@@ -665,7 +682,7 @@
+ 	}
+ 
+ 	var updateErrs []error
+-	err := wait.ExponentialBackoff(updateBackoff, func() (bool, error) {
++	err := wait.ExponentialBackoffWithContext(nim.runContext(), updateBackoff, func(context.Context) (bool, error) {
+ 		if err := nim.tryUninstallDriverFromCSINode(csiKubeClient, csiDriverName); err != nil {
+ 			updateErrs = append(updateErrs, err)
+ 			return false, nil
+@@ -686,7 +703,7 @@
+ 	defer nim.lock.Unlock()
+ 
+ 	nodeInfoClient := csiKubeClient.StorageV1().CSINodes()
+-	nodeInfo, err := nodeInfoClient.Get(context.TODO(), string(nim.nodeName), metav1.GetOptions{})
++	nodeInfo, err := nodeInfoClient.Get(nim.runContext(), string(nim.nodeName), metav1.GetOptions{})
+ 	if err != nil && errors.IsNotFound(err) {
+ 		return nil
+ 	} else if err != nil {
+@@ -712,7 +729,7 @@
+ 	}
+ 	nodeInfo.Spec.Drivers = drivers
+ 
+-	_, err = nodeInfoClient.Update(context.TODO(), nodeInfo, metav1.UpdateOptions{})
++	_, err = nodeInfoClient.Update(nim.runContext(), nodeInfo, metav1.UpdateOptions{})
+ 
+ 	return err // do not wrap error
+ 
+@@ -733,7 +750,7 @@
+ 	}
+ 
+ 	var updateErrs []error
+-	err := wait.ExponentialBackoff(updateBackoff, func() (bool, error) {
++	err := wait.ExponentialBackoffWithContext(nim.runContext(), updateBackoff, func(context.Context) (bool, error) {
+ 		if err := nim.tryUpdateCSINodeStorageHealth(csiKubeClient, driverName, conditions); err != nil {
+ 			updateErrs = append(updateErrs, err)
+ 			return false, nil
+@@ -754,7 +771,7 @@
+ 	nim.lock.Lock()
+ 	defer nim.lock.Unlock()
+ 
+-	nodeInfo, err := csiKubeClient.StorageV1().CSINodes().Get(context.TODO(), string(nim.nodeName), metav1.GetOptions{})
++	nodeInfo, err := csiKubeClient.StorageV1().CSINodes().Get(nim.runContext(), string(nim.nodeName), metav1.GetOptions{})
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -783,7 +800,7 @@
+ 		combined = append(combined, storagev1.StorageHealth{Name: driverName, HealthConditions: conditions})
+ 	}
+ 	nodeInfo.Status.StorageHealth = combined
+-	_, err = csiKubeClient.StorageV1().CSINodes().UpdateStatus(context.TODO(), nodeInfo, metav1.UpdateOptions{})
++	_, err = csiKubeClient.StorageV1().CSINodes().UpdateStatus(nim.runContext(), nodeInfo, metav1.UpdateOptions{})
+ 	return err
+ }
+ 
+diff --git a/deps/github.com/openshift/kubernetes/pkg/volume/util/nestedpendingoperations/nestedpendingoperations.go b/deps/github.com/openshift/kubernetes/pkg/volume/util/nestedpendingoperations/nestedpendingoperations.go
+--- a/deps/github.com/openshift/kubernetes/pkg/volume/util/nestedpendingoperations/nestedpendingoperations.go
++++ b/deps/github.com/openshift/kubernetes/pkg/volume/util/nestedpendingoperations/nestedpendingoperations.go
+@@ -100,6 +100,9 @@
+ 	// and evaluate results after that.
+ 	Wait()
+ 
++	// WaitForCompletion waits for active operations, ignoring entries held for backoff.
++	WaitForCompletion()
++
+ 	// IsOperationPending returns true if an operation for the given volumeName
+ 	// and one of podName or nodeName is pending, otherwise it returns false
+ 	IsOperationPending(
+@@ -358,6 +361,24 @@
+ 	}
+ }
+ 
++func (grm *nestedPendingOperations) WaitForCompletion() {
++	grm.lock.Lock()
++	defer grm.lock.Unlock()
++	for {
++		pending := false
++		for _, op := range grm.operations {
++			if op.operationPending {
++				pending = true
++				break
++			}
++		}
++		if !pending {
++			return
++		}
++		grm.cond.Wait()
++	}
++}
++
+ type operationKey struct {
+ 	volumeName v1.UniqueVolumeName
+ 	podName    volumetypes.UniquePodName
+diff --git a/deps/github.com/openshift/kubernetes/pkg/volume/util/operationexecutor/operation_executor.go b/deps/github.com/openshift/kubernetes/pkg/volume/util/operationexecutor/operation_executor.go
+--- a/deps/github.com/openshift/kubernetes/pkg/volume/util/operationexecutor/operation_executor.go
++++ b/deps/github.com/openshift/kubernetes/pkg/volume/util/operationexecutor/operation_executor.go
+@@ -154,7 +154,16 @@
+ // NewOperationExecutor returns a new instance of OperationExecutor.
+ func NewOperationExecutor(
+ 	operationGenerator OperationGenerator) OperationExecutor {
+-
++	return newOperationExecutor(operationGenerator)
++}
++
++// NewOperationExecutorWithWait returns a function that joins pending operations after scheduling stops.
++func NewOperationExecutorWithWait(operationGenerator OperationGenerator) (OperationExecutor, func()) {
++	oe := newOperationExecutor(operationGenerator)
++	return oe, oe.pendingOperations.WaitForCompletion
++}
++
++func newOperationExecutor(operationGenerator OperationGenerator) *operationExecutor {
+ 	return &operationExecutor{
+ 		pendingOperations: nestedpendingoperations.NewNestedPendingOperations(
+ 			true /* exponentialBackOffOnError */),
+diff --git a/deps/github.com/openshift/kubernetes/staging/src/k8s.io/apiserver/pkg/server/dynamiccertificates/dynamic_cafile_content.go b/deps/github.com/openshift/kubernetes/staging/src/k8s.io/apiserver/pkg/server/dynamiccertificates/dynamic_cafile_content.go
+--- a/deps/github.com/openshift/kubernetes/staging/src/k8s.io/apiserver/pkg/server/dynamiccertificates/dynamic_cafile_content.go
++++ b/deps/github.com/openshift/kubernetes/staging/src/k8s.io/apiserver/pkg/server/dynamiccertificates/dynamic_cafile_content.go
+@@ -156,20 +156,26 @@
+ // Run starts the controller and blocks until stopCh is closed.
+ func (c *DynamicFileCAContent) Run(ctx context.Context, workers int) {
+ 	defer utilruntime.HandleCrashWithContext(ctx)
+-	defer c.queue.ShutDown()
++	var group wait.Group
++	defer func() {
++		c.queue.ShutDown()
++		group.Wait()
++	}()
+ 
+ 	klog.InfoS("Starting controller", "name", c.name)
+ 	defer klog.InfoS("Shutting down controller", "name", c.name)
+ 
+ 	// doesn't matter what workers say, only start one.
+-	go wait.Until(c.runWorker, time.Second, ctx.Done())
++	group.Start(func() { wait.Until(c.runWorker, time.Second, ctx.Done()) })
+ 
+ 	// start the loop that watches the CA file until stopCh is closed.
+-	go wait.Until(func() {
+-		if err := c.watchCAFile(ctx.Done()); err != nil {
+-			klog.ErrorS(err, "Failed to watch CA file, will retry later")
+-		}
+-	}, time.Minute, ctx.Done())
++	group.Start(func() {
++		wait.Until(func() {
++			if err := c.watchCAFile(ctx.Done()); err != nil {
++				klog.ErrorS(err, "Failed to watch CA file, will retry later")
++			}
++		}, time.Minute, ctx.Done())
++	})
+ 
+ 	<-ctx.Done()
+ }
+diff --git a/deps/github.com/openshift/kubernetes/staging/src/k8s.io/apiserver/pkg/server/dynamiccertificates/dynamic_serving_content.go b/deps/github.com/openshift/kubernetes/staging/src/k8s.io/apiserver/pkg/server/dynamiccertificates/dynamic_serving_content.go
+--- a/deps/github.com/openshift/kubernetes/staging/src/k8s.io/apiserver/pkg/server/dynamiccertificates/dynamic_serving_content.go
++++ b/deps/github.com/openshift/kubernetes/staging/src/k8s.io/apiserver/pkg/server/dynamiccertificates/dynamic_serving_content.go
+@@ -130,20 +130,26 @@
+ // Run starts the controller and blocks until context is killed.
+ func (c *DynamicCertKeyPairContent) Run(ctx context.Context, workers int) {
+ 	defer utilruntime.HandleCrashWithContext(ctx)
+-	defer c.queue.ShutDown()
++	var group wait.Group
++	defer func() {
++		c.queue.ShutDown()
++		group.Wait()
++	}()
+ 
+ 	klog.InfoS("Starting controller", "name", c.name)
+ 	defer klog.InfoS("Shutting down controller", "name", c.name)
+ 
+ 	// doesn't matter what workers say, only start one.
+-	go wait.Until(c.runWorker, time.Second, ctx.Done())
++	group.Start(func() { wait.Until(c.runWorker, time.Second, ctx.Done()) })
+ 
+ 	// start the loop that watches the cert and key files until stopCh is closed.
+-	go wait.Until(func() {
+-		if err := c.watchCertKeyFile(ctx.Done()); err != nil {
+-			klog.ErrorS(err, "Failed to watch cert and key file, will retry later")
+-		}
+-	}, time.Minute, ctx.Done())
++	group.Start(func() {
++		wait.Until(func() {
++			if err := c.watchCertKeyFile(ctx.Done()); err != nil {
++				klog.ErrorS(err, "Failed to watch cert and key file, will retry later")
++			}
++		}, time.Minute, ctx.Done())
++	})
+ 
+ 	<-ctx.Done()
+ }
+diff --git a/deps/github.com/openshift/kubernetes/staging/src/k8s.io/apiserver/pkg/server/dynamiccertificates/tlsconfig.go b/deps/github.com/openshift/kubernetes/staging/src/k8s.io/apiserver/pkg/server/dynamiccertificates/tlsconfig.go
+--- a/deps/github.com/openshift/kubernetes/staging/src/k8s.io/apiserver/pkg/server/dynamiccertificates/tlsconfig.go
++++ b/deps/github.com/openshift/kubernetes/staging/src/k8s.io/apiserver/pkg/server/dynamiccertificates/tlsconfig.go
+@@ -238,7 +238,11 @@
+ // Run starts the kube-apiserver and blocks until stopCh is closed.
+ func (c *DynamicServingCertificateController) Run(workers int, stopCh <-chan struct{}) {
+ 	defer utilruntime.HandleCrash()
+-	defer c.queue.ShutDown()
++	var group wait.Group
++	defer func() {
++		c.queue.ShutDown()
++		group.Wait()
++	}()
+ 
+ 	klog.InfoS("Starting DynamicServingCertificateController")
+ 	defer klog.InfoS("Shutting down DynamicServingCertificateController")
+@@ -247,12 +251,12 @@
+ 	_ = c.RunOnce()
+ 
+ 	// doesn't matter what workers say, only start one.
+-	go wait.Until(c.runWorker, time.Second, stopCh)
++	group.Start(func() { wait.Until(c.runWorker, time.Second, stopCh) })
+ 
+ 	// start timer that rechecks every minute, just in case.  this also serves to prime the controller quickly.
+-	go wait.Until(func() {
+-		c.Enqueue()
+-	}, 1*time.Minute, stopCh)
++	group.Start(func() {
++		wait.Until(c.Enqueue, time.Minute, stopCh)
++	})
+ 
+ 	<-stopCh
+ }
+diff --git a/deps/github.com/openshift/kubernetes/staging/src/k8s.io/client-go/util/certificate/certificate_manager.go b/deps/github.com/openshift/kubernetes/staging/src/k8s.io/client-go/util/certificate/certificate_manager.go
+--- a/deps/github.com/openshift/kubernetes/staging/src/k8s.io/client-go/util/certificate/certificate_manager.go
++++ b/deps/github.com/openshift/kubernetes/staging/src/k8s.io/client-go/util/certificate/certificate_manager.go
+@@ -290,8 +290,9 @@
+ 	serverHealth   bool
+ 
+ 	// Context and cancel function for background goroutines.
+-	ctx    context.Context
+-	cancel func(err error)
++	ctx     context.Context
++	cancel  func(err error)
++	workers sync.WaitGroup
+ 
+ 	// the clientFn must only be accessed under the clientAccessLock
+ 	clientAccessLock sync.Mutex
+@@ -414,7 +415,16 @@
+ 
+ // Start will start the background work of rotating the certificates.
+ func (m *manager) Start() {
+-	go m.run()
++	m.workers.Add(1)
++	go func() {
++		defer m.workers.Done()
++		m.run()
++	}()
++}
++
++// Wait waits for the background certificate rotation workers after Stop.
++func (m *manager) Wait() {
++	m.workers.Wait()
+ }
+ 
+ // run, in contrast to Start, blocks while the manager is running.
+@@ -443,6 +453,8 @@
+ 			defer timer.Stop()
+ 
+ 			select {
++			case <-ctx.Done():
++				return
+ 			case <-timer.C:
+ 				// unblock when deadline expires
+ 			case <-templateChanged:
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/kuberuntime/kuberuntime_container.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/kuberuntime/kuberuntime_container.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/kuberuntime/kuberuntime_container.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/kuberuntime/kuberuntime_container.go
+@@ -60,6 +60,7 @@
+ 	"k8s.io/kubernetes/pkg/kubelet/types"
+ 	kubeutil "k8s.io/kubernetes/pkg/kubelet/util"
+ 	"k8s.io/kubernetes/pkg/kubelet/util/format"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ 	"k8s.io/kubernetes/pkg/util/tail"
+ 	volumeutil "k8s.io/kubernetes/pkg/volume/util"
+ 	"k8s.io/utils/buffer"
+@@ -793,7 +794,7 @@
+ 
+ 	start := metav1.Now()
+ 	done := make(chan struct{})
+-	go func() {
++	runlifecycle.GoForRun(ctx, func() {
+ 		defer close(done)
+ 		defer utilruntime.HandleCrashWithContext(ctx)
+ 		if _, err := m.runner.Run(ctx, containerID, pod, containerSpec, containerSpec.Lifecycle.PreStop); err != nil {
+@@ -802,9 +803,14 @@
+ 			// do not record the message in the event so that secrets won't leak from the server.
+ 			m.recordContainerEvent(ctx, pod, containerSpec, containerID.ID, v1.EventTypeWarning, events.FailedPreStopHook, "PreStopHook failed")
+ 		}
+-	}()
+-
++	})
++
++	var runDone <-chan struct{}
++	if runlifecycle.IsRunManaged(ctx) {
++		runDone = ctx.Done()
++	}
+ 	select {
++	case <-runDone:
+ 	case <-time.After(time.Duration(gracePeriod) * time.Second):
+ 		logger.V(2).Info("PreStop hook not completed in grace period", "pod", klog.KObj(pod), "podUID", pod.UID,
+ 			"containerName", containerSpec.Name, "containerID", containerID.String(), "gracePeriod", gracePeriod)
+diff --git a/deps/github.com/openshift/kubernetes/pkg/kubelet/lifecycle/handlers.go b/deps/github.com/openshift/kubernetes/pkg/kubelet/lifecycle/handlers.go
+--- a/deps/github.com/openshift/kubernetes/pkg/kubelet/lifecycle/handlers.go
++++ b/deps/github.com/openshift/kubernetes/pkg/kubelet/lifecycle/handlers.go
+@@ -36,6 +36,7 @@
+ 	"k8s.io/kubernetes/pkg/kubelet/metrics"
+ 	kubetypes "k8s.io/kubernetes/pkg/kubelet/types"
+ 	"k8s.io/kubernetes/pkg/kubelet/util/format"
++	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
+ 	httpprobe "k8s.io/kubernetes/pkg/probe/http"
+ 	"k8s.io/kubernetes/pkg/security/apparmor"
+ )
+@@ -144,6 +145,9 @@
+ 	if err != nil {
+ 		return err
+ 	}
++	if runlifecycle.IsRunManaged(ctx) {
++		req = req.WithContext(ctx)
++	}
+ 	resp, err := hr.httpDoer.Do(req)
+ 	discardHTTPRespBody(resp)
+ 

@@ -42,6 +42,7 @@ import (
 	"k8s.io/kubernetes/pkg/kubelet/lifecycle"
 	"k8s.io/kubernetes/pkg/kubelet/managed"
 	"k8s.io/kubernetes/pkg/kubelet/status"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 	"k8s.io/utils/cpuset"
 )
 
@@ -267,7 +268,13 @@ func (m *manager) Start(ctx context.Context, activePods ActivePodsFunc, sourcesR
 	}
 	// Periodically call m.reconcileState() to continue to keep the CPU sets of
 	// all pods in sync with and guaranteed CPUs handed out among them.
-	go wait.Until(func() { m.reconcileState(ctx) }, m.reconcilePeriod, wait.NeverStop)
+	stopCh := wait.NeverStop
+	if runlifecycle.IsRunManaged(ctx) {
+		stopCh = ctx.Done()
+	}
+	runlifecycle.GoForRun(ctx, func() {
+		wait.Until(func() { m.reconcileState(ctx) }, m.reconcilePeriod, stopCh)
+	})
 	return nil
 }
 

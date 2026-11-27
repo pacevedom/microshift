@@ -28,6 +28,7 @@ import (
 
 	"k8s.io/klog/v2"
 	api "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 )
 
 // DevicePlugin interface provides methods for accessing Device Plugin resources, API and unix socket.
@@ -75,24 +76,38 @@ func (c *client) Connect(ctx context.Context) error {
 	c.grpc = conn
 	c.client = client
 	c.mutex.Unlock()
-	return c.handler.PluginConnected(ctx, c.resource, c)
+	err = c.handler.PluginConnected(ctx, c.resource, c)
+	if err != nil && runlifecycle.IsRunManaged(ctx) {
+		// The server removes unsuccessful registrations without notifying
+		// the handler, which might own another client at this endpoint.
+		_ = conn.Close()
+	}
+	return err
 }
 
 // Run is for running the device plugin gRPC client.
 func (c *client) Run(ctx context.Context) {
 	logger := klog.FromContext(ctx)
-	// FIXME: passing real context to ListAndWatch results in
-	// failing TestDevicePluginReRegistration with "context cancelled" error
-	stream, err := c.client.ListAndWatch(context.TODO(), &api.Empty{})
+	// The unmanaged caller passes the short-lived registration context here.
+	// Managed callers instead pass the context for the entire kubelet run.
+	streamCtx := context.TODO()
+	if runlifecycle.IsRunManaged(ctx) {
+		streamCtx = ctx
+	}
+	stream, err := c.client.ListAndWatch(streamCtx, &api.Empty{})
 	if err != nil {
-		logger.Error(err, "ListAndWatch ended unexpectedly for device plugin", "resource", c.resource)
+		if streamCtx.Err() == nil {
+			logger.Error(err, "ListAndWatch ended unexpectedly for device plugin", "resource", c.resource)
+		}
 		return
 	}
 
 	for {
 		response, err := stream.Recv()
 		if err != nil {
-			logger.Error(err, "ListAndWatch ended unexpectedly for device plugin", "resource", c.resource)
+			if streamCtx.Err() == nil {
+				logger.Error(err, "ListAndWatch ended unexpectedly for device plugin", "resource", c.resource)
+			}
 			return
 		}
 		logger.V(2).Info("State pushed for device plugin", "resource", c.resource, "resourceCapacity", len(response.Devices))

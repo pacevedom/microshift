@@ -17,6 +17,7 @@ limitations under the License.
 package stats
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -28,6 +29,7 @@ import (
 	"k8s.io/component-helpers/storage/ephemeral"
 	"k8s.io/klog/v2"
 	stats "k8s.io/kubelet/pkg/apis/stats/v1alpha1"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 	"k8s.io/kubernetes/pkg/volume"
 	"k8s.io/kubernetes/pkg/volume/util"
 	utiltrace "k8s.io/utils/trace"
@@ -65,10 +67,19 @@ func newVolumeStatCalculator(statsProvider Provider, jitterPeriod time.Duration,
 
 // StartOnce starts pod volume calc that will occur periodically in the background until s.StopOnce is called
 func (s *volumeStatCalculator) StartOnce(logger klog.Logger) *volumeStatCalculator {
+	return s.startWithContext(klog.NewContext(context.Background(), logger))
+}
+
+func (s *volumeStatCalculator) startWithContext(ctx context.Context) *volumeStatCalculator {
 	s.startO.Do(func() {
-		go wait.JitterUntil(func() {
-			s.calcAndStoreStats(logger)
-		}, s.jitterPeriod, 1.0, true, s.stopChannel)
+		logger := klog.FromContext(ctx)
+		runlifecycle.GoForRun(ctx, func() {
+			if runlifecycle.IsRunManaged(ctx) {
+				stop := context.AfterFunc(ctx, func() { s.StopOnce() })
+				defer stop()
+			}
+			wait.JitterUntil(func() { s.calcAndStoreStats(logger) }, s.jitterPeriod, 1.0, true, s.stopChannel)
+		})
 	})
 	return s
 }

@@ -41,6 +41,14 @@ import (
 // BuildAuth creates an authenticator, an authorizer, and a matching authorizer attributes getter compatible with the kubelet's needs
 // It returns AuthInterface, a run method to start internal controllers (like cert reloading) and error.
 func BuildAuth(nodeName types.NodeName, client clientset.Interface, config kubeletconfig.KubeletConfiguration) (server.AuthInterface, func(<-chan struct{}), error) {
+	auth, run, err := buildAuth(nodeName, client, config)
+	if err != nil {
+		return nil, nil, err
+	}
+	return auth, runCAReloadUntil(run), nil
+}
+
+func buildAuth(nodeName types.NodeName, client clientset.Interface, config kubeletconfig.KubeletConfiguration) (server.AuthInterface, func(context.Context), error) {
 	// Get clients, if provided
 	var (
 		tokenClient authenticationclient.AuthenticationV1Interface
@@ -51,7 +59,7 @@ func BuildAuth(nodeName types.NodeName, client clientset.Interface, config kubel
 		sarClient = client.AuthorizationV1()
 	}
 
-	authenticator, runAuthenticatorCAReload, clientCAProvider, err := BuildAuthn(tokenClient, config.Authentication)
+	authenticator, runAuthenticatorCAReload, clientCAProvider, err := buildAuthn(tokenClient, config.Authentication)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -60,6 +68,7 @@ func BuildAuth(nodeName types.NodeName, client clientset.Interface, config kubel
 
 	authorizer, err := BuildAuthz(sarClient, config.Authorization)
 	if err != nil {
+		stopCAReload(runAuthenticatorCAReload)
 		return nil, nil, err
 	}
 	authorizer = wrapAuthorizerWithMetricsScraper(authorizer)
@@ -69,6 +78,14 @@ func BuildAuth(nodeName types.NodeName, client clientset.Interface, config kubel
 
 // BuildAuthn creates an authenticator compatible with the kubelet's needs
 func BuildAuthn(client authenticationclient.AuthenticationV1Interface, authn kubeletconfig.KubeletAuthentication) (authenticator.Request, func(<-chan struct{}), dynamiccertificates.CAContentProvider, error) {
+	auth, run, caProvider, err := buildAuthn(client, authn)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return auth, runCAReloadUntil(run), caProvider, nil
+}
+
+func buildAuthn(client authenticationclient.AuthenticationV1Interface, authn kubeletconfig.KubeletAuthentication) (authenticator.Request, func(context.Context), dynamiccertificates.CAContentProvider, error) {
 	var caContentProvider dynamiccertificates.CAContentProvider
 	var dynamicCAContentFromFile *dynamiccertificates.DynamicFileCAContent
 	var err error
@@ -82,6 +99,11 @@ func BuildAuthn(client authenticationclient.AuthenticationV1Interface, authn kub
 		// no client CA configured, make a non-nil no-op CA provider
 		caContentProvider = dynamiccertificates.NewUnionCAContentProvider()
 	}
+	run := func(ctx context.Context) {
+		if dynamicCAContentFromFile != nil {
+			dynamicCAContentFromFile.Run(ctx, 1)
+		}
+	}
 
 	authenticatorConfig := authenticatorfactory.DelegatingAuthenticatorConfig{
 		Anonymous:                          &apiserver.AnonymousAuthConfig{Enabled: authn.Anonymous.Enabled},
@@ -91,6 +113,7 @@ func BuildAuthn(client authenticationclient.AuthenticationV1Interface, authn kub
 
 	if authn.Webhook.Enabled {
 		if client == nil {
+			stopCAReload(run)
 			return nil, nil, nil, errors.New("no client provided, cannot use webhook authentication")
 		}
 		authenticatorConfig.WebhookRetryBackoff = genericoptions.DefaultAuthWebhookRetryBackoff()
@@ -99,24 +122,34 @@ func BuildAuthn(client authenticationclient.AuthenticationV1Interface, authn kub
 
 	authenticator, _, err := authenticatorConfig.New()
 	if err != nil {
+		stopCAReload(run)
 		return nil, nil, nil, err
 	}
 
-	return authenticator, func(stopCh <-chan struct{}) {
-		// generate a context from stopCh. This is to avoid modifying files which are relying on this method
-		// TODO: See if we can pass ctx to the current method
-		ctx, cancel := context.WithCancel(context.Background())
+	return authenticator, run, caContentProvider, nil
+}
+
+func stopCAReload(run func(context.Context)) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	run(ctx)
+}
+
+func runCAReloadUntil(run func(context.Context)) func(<-chan struct{}) {
+	return func(stopCh <-chan struct{}) {
 		go func() {
-			select {
-			case <-stopCh:
-				cancel() // stopCh closed, so cancel our context
-			case <-ctx.Done():
-			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go func() {
+				select {
+				case <-stopCh:
+					cancel()
+				case <-ctx.Done():
+				}
+			}()
+			run(ctx)
 		}()
-		if dynamicCAContentFromFile != nil {
-			go dynamicCAContentFromFile.Run(ctx, 1)
-		}
-	}, caContentProvider, err
+	}
 }
 
 // BuildAuthz creates an authorizer compatible with the kubelet's needs

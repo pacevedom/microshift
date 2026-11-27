@@ -100,6 +100,9 @@ type NestedPendingOperations interface {
 	// and evaluate results after that.
 	Wait()
 
+	// WaitForCompletion waits for active operations, ignoring entries held for backoff.
+	WaitForCompletion()
+
 	// IsOperationPending returns true if an operation for the given volumeName
 	// and one of podName or nodeName is pending, otherwise it returns false
 	IsOperationPending(
@@ -354,6 +357,24 @@ func (grm *nestedPendingOperations) Wait() {
 	defer grm.lock.Unlock()
 
 	for len(grm.operations) > 0 {
+		grm.cond.Wait()
+	}
+}
+
+func (grm *nestedPendingOperations) WaitForCompletion() {
+	grm.lock.Lock()
+	defer grm.lock.Unlock()
+	for {
+		pending := false
+		for _, op := range grm.operations {
+			if op.operationPending {
+				pending = true
+				break
+			}
+		}
+		if !pending {
+			return
+		}
 		grm.cond.Wait()
 	}
 }

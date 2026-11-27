@@ -27,6 +27,7 @@ import (
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/pkg/kubelet/metrics"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 )
 
 const eventedPLEGContainerEventsChannelCapacity = 1000
@@ -62,7 +63,7 @@ func NewEventedPLEG(runtimeService internalapi.RuntimeService, relister podRelis
 // stream retries are exhausted.
 func (e *EventedPLEG) Start(ctx context.Context) {
 	e.startOnce.Do(func() {
-		go e.watchEventsChannel(ctx)
+		runlifecycle.GoForRun(ctx, func() { e.watchEventsChannel(ctx) })
 	})
 }
 

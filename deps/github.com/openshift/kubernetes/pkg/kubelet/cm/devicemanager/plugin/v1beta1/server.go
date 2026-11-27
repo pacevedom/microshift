@@ -36,13 +36,14 @@ import (
 	"k8s.io/kubernetes/pkg/kubelet/kubeletconfig"
 	"k8s.io/kubernetes/pkg/kubelet/metrics"
 	"k8s.io/kubernetes/pkg/kubelet/pluginmanager/cache"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 )
 
 // Server interface provides methods for Device plugin registration server.
 type Server interface {
 	cache.PluginHandler
 	healthz.HealthChecker
-	Start(klog.Logger) error
+	Start(context.Context) error
 	Stop(klog.Logger) error
 	SocketPath() string
 }
@@ -51,14 +52,17 @@ type server struct {
 	socketName string
 	socketDir  string
 	mutex      sync.Mutex
+	stopMutex  sync.Mutex
 	wg         sync.WaitGroup
 	grpc       *grpc.Server
 	rhandler   RegistrationHandler
 	chandler   ClientHandler
 	clients    map[string][]Client
+	runCtx     context.Context
 
 	// lastError records the last runtime error. A server is considered healthy till an actual error occurs.
-	lastError error
+	healthMutex sync.RWMutex
+	lastError   error
 
 	api.UnsafeRegistrationServer
 }
@@ -83,7 +87,8 @@ func NewServer(logger klog.Logger, socketPath string, rh RegistrationHandler, ch
 	return s, nil
 }
 
-func (s *server) Start(logger klog.Logger) error {
+func (s *server) Start(ctx context.Context) error {
+	logger := klog.FromContext(ctx)
 	logger.V(2).Info("Starting device plugin registration server")
 
 	if err := os.MkdirAll(s.socketDir, 0750); err != nil {
@@ -112,22 +117,50 @@ func (s *server) Start(logger klog.Logger) error {
 	}
 
 	s.wg.Add(1)
-	s.grpc = grpc.NewServer([]grpc.ServerOption{}...)
+	var opts []grpc.ServerOption
+	if runlifecycle.IsRunManaged(ctx) {
+		s.runCtx = ctx
+		// Stop must also join registration RPCs, which can write device
+		// state after the listener itself has closed.
+		opts = append(opts, grpc.WaitForHandlers(true))
+	}
+	grpcServer := grpc.NewServer(opts...)
+	s.grpc = grpcServer
 
 	api.RegisterRegistrationServer(s.grpc, s)
 	go func() {
 		defer s.wg.Done()
 		s.setHealthy()
-		if err = s.grpc.Serve(ln); err != nil {
-			s.setUnhealthy(err)
-			logger.Error(err, "Error while serving device plugin registration grpc server")
+		if err := grpcServer.Serve(ln); err != nil {
+			if s.runCtx == nil || s.runCtx.Err() == nil {
+				s.setUnhealthy(err)
+				logger.Error(err, "Error while serving device plugin registration grpc server")
+			}
 		}
 	}()
+	if s.runCtx != nil {
+		runlifecycle.CleanupAfterRun(ctx, func() {
+			if err := s.Stop(logger); err != nil {
+				logger.Error(err, "Failed to stop device plugin registration server")
+			}
+		})
+	}
 
 	return nil
 }
 
 func (s *server) Stop(logger klog.Logger) error {
+	s.stopMutex.Lock()
+	defer s.stopMutex.Unlock()
+
+	if s.runCtx != nil && s.grpc != nil {
+		// First prevent new registrations and let in-flight handlers
+		// finish. Do not hold s.mutex, which the handlers may need.
+		s.grpc.Stop()
+		s.wg.Wait()
+		s.grpc = nil
+	}
+
 	s.visitClients(func(r string, c Client) {
 		if err := s.disconnectClient(logger, r, c); err != nil {
 			logger.Error(err, "Failed to disconnect device plugin client", "resourceName", r)
@@ -137,13 +170,15 @@ func (s *server) Stop(logger klog.Logger) error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
-	if s.grpc == nil {
+	if s.grpc == nil && s.runCtx == nil {
 		return nil
 	}
 
-	s.grpc.Stop()
-	s.wg.Wait()
-	s.grpc = nil
+	if s.grpc != nil {
+		s.grpc.Stop()
+		s.wg.Wait()
+		s.grpc = nil
+	}
 	// During kubelet termination, we do not need the registration server,
 	// and we consider the kubelet to be healthy even when it is down.
 	s.setHealthy()
@@ -213,16 +248,22 @@ func (s *server) Name() string {
 }
 
 func (s *server) Check(_ *http.Request) error {
+	s.healthMutex.RLock()
+	defer s.healthMutex.RUnlock()
 	return s.lastError
 }
 
 // setHealthy sets the health status of the gRPC server.
 func (s *server) setHealthy() {
+	s.healthMutex.Lock()
+	defer s.healthMutex.Unlock()
 	s.lastError = nil
 }
 
 // setUnhealthy sets the health status of the gRPC server to unhealthy.
 func (s *server) setUnhealthy(err error) {
+	s.healthMutex.Lock()
+	defer s.healthMutex.Unlock()
 	if err == nil {
 		s.lastError = fmt.Errorf("device registration error: device plugin registration gRPC server failed and no device plugins can register")
 		return

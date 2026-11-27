@@ -21,6 +21,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/http"
@@ -47,6 +48,7 @@ import (
 
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	v1qos "k8s.io/kubernetes/pkg/apis/core/v1/helper/qos"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/tainttoleration"
 	utilfs "k8s.io/kubernetes/pkg/util/filesystem"
 	utilpod "k8s.io/kubernetes/pkg/util/pod"
@@ -379,6 +381,15 @@ func newCrashLoopBackOff(kubeCfg *kubeletconfiginternal.KubeletConfiguration) (t
 	return boMax, boInitial
 }
 
+// startKubeletInformers starts a factory with the lifetime of its owner.
+func startKubeletInformers(ctx context.Context, factory informers.SharedInformerFactory, stopCh <-chan struct{}) {
+	if runlifecycle.IsRunManaged(ctx) {
+		stopCh = ctx.Done()
+		runlifecycle.CleanupAfterRun(ctx, factory.Shutdown)
+	}
+	factory.Start(stopCh)
+}
+
 // makePodSourceConfig creates a config.PodConfig from the given
 // KubeletConfiguration or returns an error.
 func makePodSourceConfig(ctx context.Context, kubeCfg *kubeletconfiginternal.KubeletConfiguration, kubeDeps *Dependencies, nodeName types.NodeName, nodeHasSynced func() bool) (*config.PodConfig, error) {
@@ -398,18 +409,18 @@ func makePodSourceConfig(ctx context.Context, kubeCfg *kubeletconfiginternal.Kub
 	// define file config source
 	if kubeCfg.StaticPodPath != "" {
 		logger.Info("Adding static pod path", "path", kubeCfg.StaticPodPath)
-		config.NewSourceFile(logger, kubeCfg.StaticPodPath, nodeName, kubeCfg.FileCheckFrequency.Duration, cfg.Channel(ctx, kubetypes.FileSource))
+		config.NewSourceFileWithContext(ctx, kubeCfg.StaticPodPath, nodeName, kubeCfg.FileCheckFrequency.Duration, cfg.Channel(ctx, kubetypes.FileSource))
 	}
 
 	// define url config source
 	if kubeCfg.StaticPodURL != "" {
 		logger.Info("Adding pod URL with HTTP header", "URL", kubeCfg.StaticPodURL, "header", manifestURLHeader)
-		config.NewSourceURL(logger, kubeCfg.StaticPodURL, manifestURLHeader, nodeName, kubeCfg.HTTPCheckFrequency.Duration, cfg.Channel(ctx, kubetypes.HTTPSource))
+		config.NewSourceURLWithContext(ctx, kubeCfg.StaticPodURL, manifestURLHeader, nodeName, kubeCfg.HTTPCheckFrequency.Duration, cfg.Channel(ctx, kubetypes.HTTPSource))
 	}
 
 	if kubeDeps.KubeClient != nil {
 		logger.Info("Adding apiserver pod source")
-		config.NewSourceApiserver(logger, kubeDeps.KubeClient, nodeName, nodeHasSynced, cfg.Channel(ctx, kubetypes.ApiserverSource))
+		config.NewSourceApiserverWithContext(ctx, kubeDeps.KubeClient, nodeName, nodeHasSynced, cfg.Channel(ctx, kubetypes.ApiserverSource))
 	}
 	return cfg, nil
 }
@@ -519,7 +530,7 @@ func NewMainKubelet(ctx context.Context,
 		nodeInformer = kubeInformers.Core().V1().Nodes()
 		nodeLister = nodeInformer.Lister()
 		nodeHasSynced = newNodeHasSyncedFunc(nodeLister, nodeName)
-		kubeInformers.Start(wait.NeverStop)
+		startKubeletInformers(ctx, kubeInformers, wait.NeverStop)
 		logger.Info("Attempting to sync node with API server")
 	} else {
 		// we don't have a client to sync!
@@ -582,7 +593,7 @@ func NewMainKubelet(ctx context.Context,
 		}))
 		serviceLister = kubeInformers.Core().V1().Services().Lister()
 		serviceHasSynced = kubeInformers.Core().V1().Services().Informer().HasSynced
-		kubeInformers.Start(wait.NeverStop)
+		startKubeletInformers(ctx, kubeInformers, wait.NeverStop)
 	} else {
 		serviceIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
 		serviceLister = corelisters.NewServiceLister(serviceIndexer)
@@ -614,6 +625,14 @@ func NewMainKubelet(ctx context.Context,
 		}
 	}
 
+	if watcher, ok := oomWatcher.(io.Closer); ok {
+		runlifecycle.CleanupAfterRun(ctx, func() {
+			if err := watcher.Close(); err != nil {
+				logger.Error(err, "Failed to close OOM watcher")
+			}
+		})
+	}
+
 	clusterDNS := make([]net.IP, 0, len(kubeCfg.ClusterDNS))
 	for _, ipEntry := range kubeCfg.ClusterDNS {
 		ip := netutils.ParseIPSloppy(ipEntry)
@@ -639,6 +658,7 @@ func NewMainKubelet(ctx context.Context,
 	tracer := kubeDeps.TracerProvider.Tracer(instrumentationScope)
 
 	klet := &Kubelet{
+		runCtx:                        ctx,
 		hostname:                     hostname,
 		nodeName:                     nodeName,
 		kubeClient:                   kubeDeps.KubeClient,
@@ -694,8 +714,8 @@ func NewMainKubelet(ctx context.Context,
 	if klet.kubeClient != nil {
 		switch kubeCfg.ConfigMapAndSecretChangeDetectionStrategy {
 		case kubeletconfiginternal.WatchChangeDetectionStrategy:
-			secretManager = secret.NewWatchingSecretManager(klet.kubeClient, klet.resyncInterval)
-			configMapManager = configmap.NewWatchingConfigMapManager(klet.kubeClient, klet.resyncInterval)
+			secretManager = secret.NewWatchingSecretManagerWithContext(ctx, klet.kubeClient, klet.resyncInterval)
+			configMapManager = configmap.NewWatchingConfigMapManagerWithContext(ctx, klet.kubeClient, klet.resyncInterval)
 		case kubeletconfiginternal.TTLCacheChangeDetectionStrategy:
 			secretManager = secret.NewCachingSecretManager(
 				klet.kubeClient, manager.GetObjectTTLFromNodeFunc(ctx, klet.GetNode))
@@ -723,9 +743,9 @@ func NewMainKubelet(ctx context.Context,
 
 	imageBackOff := flowcontrol.NewBackOff(imageBackOffPeriod, MaxImageBackOff)
 
-	klet.livenessManager = proberesults.NewManager()
-	klet.readinessManager = proberesults.NewManager()
-	klet.startupManager = proberesults.NewManager()
+	klet.livenessManager = proberesults.NewManagerWithContext(ctx)
+	klet.readinessManager = proberesults.NewManagerWithContext(ctx)
+	klet.startupManager = proberesults.NewManagerWithContext(ctx)
 	podCache := kubecontainer.NewCache()
 	klet.podCache = podCache
 
@@ -777,10 +797,14 @@ func NewMainKubelet(ctx context.Context,
 		return nil, fmt.Errorf("failed to initialize container log manager: %v", err)
 	}
 	klet.containerLogManager = containerLogManager
+	if logManager, ok := containerLogManager.(interface{ Close() }); ok {
+		runlifecycle.CleanupAfterRun(ctx, logManager.Close)
+	}
 
 	klet.reasonCache = NewReasonCache()
 	klet.workQueue = queue.NewBasicWorkQueue(klet.clock)
 	klet.podWorkers = newPodWorkers(
+		ctx,
 		klet,
 		kubeDeps.Recorder,
 		klet.workQueue,
@@ -804,7 +828,7 @@ func NewMainKubelet(ctx context.Context,
 		}
 	}
 
-	tokenManager := token.NewManager(kubeDeps.KubeClient)
+	tokenManager := token.NewManagerWithContext(ctx, kubeDeps.KubeClient)
 	getServiceAccount := func(namespace, name string) (*v1.ServiceAccount, error) {
 		return nil, fmt.Errorf("get service account is not implemented")
 	}
@@ -929,7 +953,7 @@ func NewMainKubelet(ctx context.Context,
 		return nil, err
 	}
 	klet.containerGC = containerGC
-	klet.containerDeletor = newPodContainerDeletor(logger, klet.containerRuntime, max(containerGCPolicy.MaxPerPodContainer, minDeadContainerInPod))
+	klet.containerDeletor = newPodContainerDeletor(ctx, klet.containerRuntime, max(containerGCPolicy.MaxPerPodContainer, minDeadContainerInPod))
 
 	// setup imageManager
 	imageManager, err := images.NewImageGCManager(klet.containerRuntime, klet.StatsProvider, postImageGCHooks, kubeDeps.Recorder, nodeRef, imageGCPolicy, kubeDeps.TracerProvider)
@@ -949,7 +973,7 @@ func NewMainKubelet(ctx context.Context,
 
 		// kubelet configuration that automatically rotates serving certs
 		if kubeCfg.ServerTLSBootstrap && utilfeature.DefaultFeatureGate.Enabled(features.RotateKubeletServerCertificate) {
-			klet.serverCertificateManager, err = kubeletcertificate.NewKubeletServerCertificateManager(klet.kubeClient, kubeCfg, klet.nodeName, func() []v1.NodeAddress {
+			klet.serverCertificateManager, err = kubeletcertificate.NewKubeletServerCertificateManagerWithContext(ctx, klet.kubeClient, kubeCfg, klet.nodeName, func() []v1.NodeAddress {
 				return klet.getLastObservedNodeAddresses(ctx)
 			}, certDirectory)
 			if err != nil {
@@ -1014,7 +1038,8 @@ func NewMainKubelet(ctx context.Context,
 	if kubeDeps.ProbeManager != nil {
 		klet.probeManager = kubeDeps.ProbeManager
 	} else {
-		klet.probeManager = prober.NewManager(
+		klet.probeManager = prober.NewManagerWithContext(
+			ctx,
 			klet.statusManager,
 			klet.livenessManager,
 			klet.readinessManager,
@@ -1049,10 +1074,10 @@ func NewMainKubelet(ctx context.Context,
 			clock.RealClock{},
 		)
 		klet.podCertificateManager = podCertificateManager
-		kubeInformers.Start(ctx.Done())
-		go podCertificateManager.Run(ctx)
+		startKubeletInformers(ctx, kubeInformers, ctx.Done())
+		runlifecycle.GoForRun(ctx, func() { podCertificateManager.Run(ctx) })
 
-		metrics.RegisterCollectors(collectors.PodCertificateCollectorFor(podCertificateManager))
+		metrics.RegisterRunCollectors(ctx, collectors.PodCertificateCollectorFor(podCertificateManager))
 	} else {
 		klet.podCertificateManager = &podcertificate.NoOpManager{}
 		logger.Info("Not starting PodCertificateRequest manager because we are in static kubelet mode or the PodCertificateProjection feature gate is disabled")
@@ -1228,6 +1253,9 @@ type serviceLister interface {
 
 // Kubelet is the main kubelet implementation.
 type Kubelet struct {
+	// runCtx owns work that must outlive individual pod sync requests.
+	runCtx context.Context
+
 	kubeletConfiguration kubeletconfiginternal.KubeletConfiguration
 
 	// hostname is the hostname the kubelet detected or was given via flag/config
@@ -1737,21 +1765,23 @@ func (kl *Kubelet) setupDataDirs(logger klog.Logger) error {
 func (kl *Kubelet) StartGarbageCollection(ctx context.Context) {
 	logger := klog.FromContext(ctx)
 	loggedContainerGCFailure := false
-	go wait.UntilWithContext(ctx, func(ctx context.Context) {
-		if err := kl.containerGC.GarbageCollect(ctx); err != nil {
-			logger.Error(err, "Container garbage collection failed")
-			kl.recorder.WithLogger(logger).Eventf(kl.nodeRefWithUID(), v1.EventTypeWarning, events.ContainerGCFailed, "%s", err.Error())
-			loggedContainerGCFailure = true
-		} else {
-			var vLevel klog.Level = 4
-			if loggedContainerGCFailure {
-				vLevel = 1
-				loggedContainerGCFailure = false
-			}
+	runlifecycle.GoForRun(ctx, func() {
+		wait.UntilWithContext(ctx, func(ctx context.Context) {
+			if err := kl.containerGC.GarbageCollect(ctx); err != nil {
+				logger.Error(err, "Container garbage collection failed")
+				kl.recorder.WithLogger(logger).Eventf(kl.nodeRefWithUID(), v1.EventTypeWarning, events.ContainerGCFailed, "%s", err.Error())
+				loggedContainerGCFailure = true
+			} else {
+				var vLevel klog.Level = 4
+				if loggedContainerGCFailure {
+					vLevel = 1
+					loggedContainerGCFailure = false
+				}
 
-			logger.V(int(vLevel)).Info("Container garbage collection succeeded")
-		}
-	}, ContainerGCPeriod)
+				logger.V(int(vLevel)).Info("Container garbage collection succeeded")
+			}
+		}, ContainerGCPeriod)
+	})
 
 	// when the high threshold is set to 100, and the max age is 0 (or the max age feature is disabled)
 	// stub the image GC manager
@@ -1762,26 +1792,28 @@ func (kl *Kubelet) StartGarbageCollection(ctx context.Context) {
 
 	prevImageGCFailed := false
 	beganGC := time.Now()
-	go wait.UntilWithContext(ctx, func(ctx context.Context) {
-		if err := kl.imageManager.GarbageCollect(ctx, beganGC); err != nil {
-			if prevImageGCFailed {
-				logger.Error(err, "Image garbage collection failed multiple times in a row")
-				// Only create an event for repeated failures
-				kl.recorder.WithLogger(logger).Event(kl.nodeRefWithUID(), v1.EventTypeWarning, events.ImageGCFailed, err.Error())
+	runlifecycle.GoForRun(ctx, func() {
+		wait.UntilWithContext(ctx, func(ctx context.Context) {
+			if err := kl.imageManager.GarbageCollect(ctx, beganGC); err != nil {
+				if prevImageGCFailed {
+					logger.Error(err, "Image garbage collection failed multiple times in a row")
+					// Only create an event for repeated failures
+					kl.recorder.WithLogger(logger).Event(kl.nodeRefWithUID(), v1.EventTypeWarning, events.ImageGCFailed, err.Error())
+				} else {
+					logger.Error(err, "Image garbage collection failed once. Stats initialization may not have completed yet")
+				}
+				prevImageGCFailed = true
 			} else {
-				logger.Error(err, "Image garbage collection failed once. Stats initialization may not have completed yet")
-			}
-			prevImageGCFailed = true
-		} else {
-			var vLevel klog.Level = 4
-			if prevImageGCFailed {
-				vLevel = 1
-				prevImageGCFailed = false
-			}
+				var vLevel klog.Level = 4
+				if prevImageGCFailed {
+					vLevel = 1
+					prevImageGCFailed = false
+				}
 
-			logger.V(int(vLevel)).Info("Image garbage collection succeeded")
-		}
-	}, ImageGCPeriod)
+				logger.V(int(vLevel)).Info("Image garbage collection succeeded")
+			}
+		}, ImageGCPeriod)
+	})
 }
 
 // initializeModules will initialize internal modules that do not require the container runtime to be up.
@@ -1790,9 +1822,13 @@ func (kl *Kubelet) initializeModules(ctx context.Context) error {
 	logger := klog.FromContext(ctx)
 	// Prometheus metrics.
 	metrics.Register()
-	metrics.RegisterCollectors(
+	listPodStats := kl.StatsProvider.ListPodStats
+	if runlifecycle.IsRunManaged(ctx) {
+		listPodStats = func(context.Context) ([]statsapi.PodStats, error) { return kl.StatsProvider.ListPodStats(ctx) }
+	}
+	metrics.RegisterRunCollectors(ctx,
 		collectors.NewVolumeStatsCollector(kl),
-		collectors.NewLogMetricsCollector(kl.StatsProvider.ListPodStats),
+		collectors.NewLogMetricsCollector(listPodStats),
 	)
 	metrics.SetNodeName(kl.nodeName)
 	servermetrics.Register()
@@ -1823,11 +1859,17 @@ func (kl *Kubelet) initializeModules(ctx context.Context) error {
 	// Start the certificate manager if it was enabled.
 	if kl.serverCertificateManager != nil {
 		kl.serverCertificateManager.Start()
+		runlifecycle.CleanupAfterRun(ctx, func() {
+			kl.serverCertificateManager.Stop()
+			if manager, ok := kl.serverCertificateManager.(interface{ Wait() }); ok {
+				manager.Wait()
+			}
+		})
 	}
 
 	// Start the client CA manager if it was enabled.
 	if kl.clientCAManager != nil {
-		go kl.clientCAManager.Run(1, ctx.Done())
+		runlifecycle.GoForRun(ctx, func() { kl.clientCAManager.Run(1, ctx.Done()) })
 	}
 
 	// Start out of memory watcher.
@@ -1849,6 +1891,9 @@ func (kl *Kubelet) initializeRuntimeDependentModules(ctx context.Context) {
 	if err := kl.cadvisor.Start(); err != nil {
 		// Fail kubelet and rely on the babysitter to retry starting kubelet.
 		logger.Error(err, "Failed to start cAdvisor")
+		if runlifecycle.FailRun(ctx, fmt.Errorf("start cAdvisor: %w", err)) {
+			return
+		}
 		os.Exit(1)
 	}
 
@@ -1860,12 +1905,18 @@ func (kl *Kubelet) initializeRuntimeDependentModules(ctx context.Context) {
 	if err != nil {
 		// Fail kubelet and rely on the babysitter to retry starting kubelet.
 		logger.Error(err, "Kubelet failed to get node info")
+		if runlifecycle.FailRun(ctx, fmt.Errorf("get kubelet node info: %w", err)) {
+			return
+		}
 		os.Exit(1)
 	}
 	// containerManager must start after cAdvisor because it needs filesystem capacity information
 	if err := kl.containerManager.Start(ctx, node, kl.GetActivePods, kl.getNodeAnyWay, kl.sourcesReady, kl.statusManager, kl.runtimeService, kl.supportLocalStorageCapacityIsolation()); err != nil {
 		// Fail kubelet and rely on the babysitter to retry starting kubelet.
 		logger.Error(err, "Failed to start ContainerManager")
+		if runlifecycle.FailRun(ctx, fmt.Errorf("start ContainerManager: %w", err)) {
+			return
+		}
 		os.Exit(1)
 	}
 	// eviction manager must start after cadvisor because it needs to know if the container runtime has a dedicated imagefs
@@ -1885,10 +1936,12 @@ func (kl *Kubelet) initializeRuntimeDependentModules(ctx context.Context) {
 	// Start the plugin manager
 	logger.V(4).Info("Starting plugin manager")
 	pluginManagerStopCh := kl.pluginManagerStopCh
-	if pluginManagerStopCh == nil {
+	if runlifecycle.IsRunManaged(ctx) {
+		pluginManagerStopCh = ctx.Done()
+	} else if pluginManagerStopCh == nil {
 		pluginManagerStopCh = wait.NeverStop
 	}
-	go kl.pluginManager.Run(ctx, kl.sourcesReady, pluginManagerStopCh)
+	runlifecycle.GoForRun(ctx, func() { kl.pluginManager.Run(ctx, kl.sourcesReady, pluginManagerStopCh) })
 
 	err = kl.shutdownManager.Start(ctx)
 	if err != nil {
@@ -1939,6 +1992,9 @@ func (kl *Kubelet) Run(ctx context.Context, updates <-chan kubetypes.PodUpdate) 
 	if err := kl.initializeModules(ctx); err != nil {
 		kl.recorder.WithLogger(logger).Eventf(kl.nodeRefWithUID(), v1.EventTypeWarning, events.KubeletSetupFailed, "%s", err.Error())
 		logger.Error(err, "Failed to initialize internal modules")
+		if runlifecycle.FailRun(ctx, fmt.Errorf("initialize kubelet modules: %w", err)) {
+			return
+		}
 		os.Exit(1)
 	}
 
@@ -1952,7 +2008,7 @@ func (kl *Kubelet) Run(ctx context.Context, updates <-chan kubetypes.PodUpdate) 
 	}
 
 	// Start volume manager
-	go kl.volumeManager.Run(ctx, kl.sourcesReady)
+	runlifecycle.GoForRun(ctx, func() { kl.volumeManager.Run(ctx, kl.sourcesReady) })
 
 	if kl.kubeClient != nil {
 		// Start two go-routines to update the status.
@@ -1964,34 +2020,38 @@ func (kl *Kubelet) Run(ctx context.Context, updates <-chan kubetypes.PodUpdate) 
 		// Introduce some small jittering to ensure that over time the requests won't start
 		// accumulating at approximately the same time from the set of nodes due to priority and
 		// fairness effect.
-		go func() {
+		stopCh := wait.NeverStop
+		if runlifecycle.IsRunManaged(ctx) {
+			stopCh = ctx.Done()
+		}
+		runlifecycle.GoForRun(ctx, func() {
 			// Call updateRuntimeUp once before syncNodeStatus to make sure kubelet had already checked runtime state
 			// otherwise when restart kubelet, syncNodeStatus will report node notReady in first report period
 			kl.updateRuntimeUp(ctx)
-			wait.JitterUntil(func() { kl.syncNodeStatus(ctx) }, kl.nodeStatusUpdateFrequency, 0.04, true, wait.NeverStop)
-		}()
+			wait.JitterUntil(func() { kl.syncNodeStatus(ctx) }, kl.nodeStatusUpdateFrequency, 0.04, true, stopCh)
+		})
 
-		// Keep the previous detached behavior from context.Background while still
-		// propagating logging values for contextual logging.
-		go kl.fastStatusUpdateOnce(context.WithoutCancel(ctx))
-
-		// Keep renewing the node lease until the kubelet exits.
-		// This intentionally does not use the kubelet context so lease renewal can
-		// continue during graceful shutdown.
-		go kl.nodeLeaseController.Run(context.Background())
+		if runlifecycle.IsRunManaged(ctx) {
+			runlifecycle.GoForRun(ctx, func() { kl.fastStatusUpdateOnce(ctx) })
+			runlifecycle.GoForRun(ctx, func() { kl.nodeLeaseController.Run(ctx) })
+		} else {
+			// Keep renewing the node lease during standalone kubelet shutdown.
+			go kl.fastStatusUpdateOnce(context.WithoutCancel(ctx))
+			go kl.nodeLeaseController.Run(context.Background())
+		}
 
 		// Mirror pods for static pods may not be created immediately during node startup
 		// due to node registration or informer sync delays. They will be created eventually
 		//  when static pods are resynced (every 1-1.5 minutes).
 		// To ensure kube-scheduler is aware of static pod resource usage faster,
 		// mirror pods are created as soon as the node registers.
-		go kl.fastStaticPodsRegistration(ctx)
+		runlifecycle.GoForRun(ctx, func() { kl.fastStaticPodsRegistration(ctx) })
 	}
-	go wait.UntilWithContext(ctx, kl.updateRuntimeUp, 5*time.Second)
+	runlifecycle.GoForRun(ctx, func() { wait.UntilWithContext(ctx, kl.updateRuntimeUp, 5*time.Second) })
 
 	// Set up iptables util rules
 	if kl.makeIPTablesUtilChains {
-		kl.initNetworkUtil(logger)
+		kl.initNetworkUtil(ctx)
 	}
 
 	// Start component sync loops.
@@ -1999,7 +2059,12 @@ func (kl *Kubelet) Run(ctx context.Context, updates <-chan kubetypes.PodUpdate) 
 
 	// Start syncing RuntimeClasses if enabled.
 	if kl.runtimeClassManager != nil {
-		kl.runtimeClassManager.Start(wait.NeverStop)
+		if runlifecycle.IsRunManaged(ctx) {
+			kl.runtimeClassManager.Start(ctx.Done())
+			runlifecycle.CleanupAfterRun(ctx, kl.runtimeClassManager.Shutdown)
+		} else {
+			kl.runtimeClassManager.Start(wait.NeverStop)
+		}
 	}
 
 	// Start the pod lifecycle event generator.
@@ -2271,6 +2336,9 @@ func (kl *Kubelet) SyncPod(ctx context.Context, updateType kubetypes.SyncPodType
 	// Use WithoutCancel instead of a new context.TODO() to propagate trace context
 	// Call the container runtime's SyncPod callback
 	sctx := context.WithoutCancel(ctx)
+	if runlifecycle.IsRunManaged(ctx) {
+		sctx = trace.ContextWithSpan(klog.NewContext(kl.runCtx, logger), trace.SpanFromContext(ctx))
+	}
 	restartingAllContainers := false
 	if utilfeature.DefaultFeatureGate.Enabled(features.RestartAllContainersOnContainerExits) {
 		for _, cond := range apiPodStatus.Conditions {
@@ -2356,7 +2424,11 @@ func (kl *Kubelet) SyncTerminatingPod(ctx context.Context, pod *v1.Pod, podStatu
 	// TODO(#113606): connect this with the incoming context parameter, which comes from the pod worker.
 	// Currently, using that context causes test failures.
 	logger := klog.FromContext(ctx)
-	ctx = klog.NewContext(context.TODO(), logger)
+	if runlifecycle.IsRunManaged(ctx) {
+		ctx = klog.NewContext(kl.runCtx, logger)
+	} else {
+		ctx = klog.NewContext(context.TODO(), logger)
+	}
 	logger.V(4).Info("SyncTerminatingPod enter", "pod", klog.KObj(pod), "podUID", pod.UID)
 
 	ctx, otelSpan := kl.tracer.Start(ctx, "syncTerminatingPod", trace.WithAttributes(
@@ -2493,7 +2565,11 @@ func (kl *Kubelet) SyncTerminatingRuntimePod(ctx context.Context, runningPod *ku
 	// TODO(#113606): connect this with the incoming context parameter, which comes from the pod worker.
 	// Currently, using that context causes test failures.
 	logger := klog.FromContext(ctx)
-	ctx = klog.NewContext(context.TODO(), logger)
+	if runlifecycle.IsRunManaged(ctx) {
+		ctx = klog.NewContext(kl.runCtx, logger)
+	} else {
+		ctx = klog.NewContext(context.TODO(), logger)
+	}
 	pod := runningPod.ToAPIPod()
 	logger.V(4).Info("SyncTerminatingRuntimePod enter", "pod", klog.KObj(pod), "podUID", pod.UID)
 	defer logger.V(4).Info("SyncTerminatingRuntimePod exit", "pod", klog.KObj(pod), "podUID", pod.UID)
@@ -2682,7 +2758,7 @@ func recordAdmissionRejection(reason string) {
 // three channels (file, apiserver, and http) and creates a union of them. For
 // any new change seen, will run a sync against desired state and running state. If
 // no changes are seen to the configuration, will synchronize the last known desired
-// state every sync-frequency seconds. Never returns.
+// state every sync-frequency seconds.
 func (kl *Kubelet) syncLoop(ctx context.Context, updates <-chan kubetypes.PodUpdate, handler SyncHandler) {
 	logger := klog.FromContext(ctx)
 	logger.Info("Starting kubelet main sync loop")
@@ -2708,10 +2784,19 @@ func (kl *Kubelet) syncLoop(ctx context.Context, updates <-chan kubetypes.PodUpd
 	}
 
 	for {
+		if runlifecycle.IsRunManaged(ctx) && ctx.Err() != nil {
+			return
+		}
 		if err := kl.runtimeState.runtimeErrors(); err != nil {
 			logger.Error(err, "Skipping pod synchronization")
 			// exponential backoff
-			time.Sleep(duration)
+			if runlifecycle.IsRunManaged(ctx) {
+				if !waitForKubeletRun(ctx, duration) {
+					return
+				}
+			} else {
+				time.Sleep(duration)
+			}
 			duration = time.Duration(math.Min(float64(max), factor*float64(duration)))
 			continue
 		}
@@ -2761,7 +2846,13 @@ func (kl *Kubelet) syncLoop(ctx context.Context, updates <-chan kubetypes.PodUpd
 func (kl *Kubelet) syncLoopIteration(ctx context.Context, configCh <-chan kubetypes.PodUpdate, handler SyncHandler,
 	syncCh <-chan time.Time, housekeepingCh <-chan time.Time, plegCh <-chan *pleg.PodLifecycleEvent) bool {
 	logger := klog.FromContext(ctx)
+	var runDone <-chan struct{}
+	if runlifecycle.IsRunManaged(ctx) {
+		runDone = ctx.Done()
+	}
 	select {
+	case <-runDone:
+		return false
 	case u, open := <-configCh:
 		// Update from a config source; dispatch it to the right handler
 		// callback.
@@ -3376,6 +3467,9 @@ func (kl *Kubelet) updateRuntimeUp(ctx context.Context) {
 	kl.oneTimeInitializer.Do(func() {
 		kl.initializeRuntimeDependentModules(ctx)
 	})
+	if runlifecycle.IsRunManaged(ctx) && ctx.Err() != nil {
+		return
+	}
 	kl.runtimeState.setRuntimeSync(kl.clock.Now())
 }
 
@@ -3471,6 +3565,18 @@ func (kl *Kubelet) cleanUpContainersInPod(ctx context.Context, podID types.UID, 
 	}
 }
 
+// waitForKubeletRun returns false when the run stops before the delay elapses.
+func waitForKubeletRun(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 // fastStatusUpdateOnce starts a loop that checks if the current state of kubelet + container runtime
 // would be able to turn the node ready, and sync the ready state to the apiserver as soon as possible.
 // Function returns after the node status update after such event, or when the node is already ready.
@@ -3478,6 +3584,12 @@ func (kl *Kubelet) cleanUpContainersInPod(ctx context.Context, podID types.UID, 
 // kubelet state, runtime status and node statuses ASAP.
 func (kl *Kubelet) fastStatusUpdateOnce(ctx context.Context) {
 	start := kl.clock.Now()
+	if runlifecycle.IsRunManaged(ctx) {
+		_ = wait.PollUntilContextCancel(ctx, 100*time.Millisecond, true, func(ctx context.Context) (bool, error) {
+			return kl.fastNodeStatusUpdate(ctx, kl.clock.Since(start) >= nodeReadyGracePeriod), nil
+		})
+		return
+	}
 	stopCh := make(chan struct{})
 
 	// Keep trying to make fast node status update until either timeout is reached or an update is successful.
@@ -3647,7 +3759,7 @@ func (kl *Kubelet) OnPodSandboxReady(ctx context.Context, pod *v1.Pod) error {
 	logger.V(3).Info("OnPodSandboxReady callback invoked", "pod", klog.KObj(pod), "podUID", pod.UID)
 
 	// update the status asynchronously to avoid blocking the SyncPod flow
-	go func() {
+	runlifecycle.GoForRun(ctx, func() {
 		existingStatus, ok := kl.statusManager.GetPodStatus(pod.UID)
 		if !ok {
 			existingStatus = pod.Status
@@ -3668,7 +3780,7 @@ func (kl *Kubelet) OnPodSandboxReady(ctx context.Context, pod *v1.Pod) error {
 		logger.V(3).Info("Successfully updated PodReadyToStartContainers condition after sandbox creation",
 			"pod", klog.KObj(pod),
 			"podUID", pod.UID)
-	}()
+	})
 
 	return nil
 }

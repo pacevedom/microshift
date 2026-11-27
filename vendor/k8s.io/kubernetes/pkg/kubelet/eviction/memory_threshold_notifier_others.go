@@ -21,12 +21,14 @@ package eviction
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/klog/v2"
 	statsapi "k8s.io/kubelet/pkg/apis/stats/v1alpha1"
 	"k8s.io/kubernetes/pkg/kubelet/cm"
 	evictionapi "k8s.io/kubernetes/pkg/kubelet/eviction/api"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 )
 
 const (
@@ -40,6 +42,7 @@ type linuxMemoryThresholdNotifier struct {
 	factory    NotifierFactory
 	handler    func(string)
 	notifier   CgroupNotifier
+	notifierMu sync.Mutex
 }
 
 var _ ThresholdNotifier = &linuxMemoryThresholdNotifier{}
@@ -90,6 +93,8 @@ func (m *linuxMemoryThresholdNotifier) UpdateThreshold(ctx context.Context, summ
 	memcgThreshold.Sub(*evictionThresholdQuantity)
 	memcgThreshold.Add(*inactiveFile)
 	logger.V(3).Info("Eviction manager: setting notifier to capacity", "notifier", m.Description(), "capacity", memcgThreshold.String())
+	m.notifierMu.Lock()
+	defer m.notifierMu.Unlock()
 	if m.notifier != nil {
 		m.notifier.Stop()
 	}
@@ -98,15 +103,34 @@ func (m *linuxMemoryThresholdNotifier) UpdateThreshold(ctx context.Context, summ
 		return err
 	}
 	m.notifier = newNotifier
-	go m.notifier.Start(ctx, m.events)
+	runlifecycle.GoForRun(ctx, func() { newNotifier.Start(ctx, m.events) })
 	return nil
 }
 
 func (m *linuxMemoryThresholdNotifier) Start(ctx context.Context) {
 	logger := klog.FromContext(ctx)
 	logger.Info("Eviction manager: created memoryThresholdNotifier", "notifier", m.Description())
-	for range m.events {
-		m.handler(fmt.Sprintf("eviction manager: %s crossed", m.Description()))
+	var stop <-chan struct{}
+	if runlifecycle.IsRunManaged(ctx) {
+		stop = ctx.Done()
+		runlifecycle.CleanupAfterRun(ctx, func() {
+			m.notifierMu.Lock()
+			defer m.notifierMu.Unlock()
+			if m.notifier != nil {
+				m.notifier.Stop()
+			}
+		})
+	}
+	for {
+		select {
+		case <-stop:
+			return
+		case _, ok := <-m.events:
+			if !ok {
+				return
+			}
+			m.handler(fmt.Sprintf("eviction manager: %s crossed", m.Description()))
+		}
 	}
 }
 

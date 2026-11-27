@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apiserver/pkg/server/healthz"
 	"k8s.io/klog/v2"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 )
 
 // WatchdogClient defines the interface for interacting with the systemd watchdog.
@@ -139,29 +140,31 @@ func (hc *healthChecker) Start(ctx context.Context) {
 	}
 	logger.Info("Starting systemd watchdog with interval", "interval", hc.interval)
 
-	go wait.UntilWithContext(ctx, func(ctx context.Context) {
-		if err := hc.doCheck(); err != nil {
-			logger.Error(err, "Do not notify watchdog this iteration as the kubelet is reportedly not healthy")
-			return
-		}
+	runlifecycle.GoForRun(ctx, func() {
+		wait.UntilWithContext(ctx, func(ctx context.Context) {
+			if err := hc.doCheck(); err != nil {
+				logger.Error(err, "Do not notify watchdog this iteration as the kubelet is reportedly not healthy")
+				return
+			}
 
-		err := wait.ExponentialBackoffWithContext(ctx, hc.retryBackoff, func(_ context.Context) (bool, error) {
-			ack, err := hc.watchdog.SdNotify(false)
+			err := wait.ExponentialBackoffWithContext(ctx, hc.retryBackoff, func(_ context.Context) (bool, error) {
+				ack, err := hc.watchdog.SdNotify(false)
+				if err != nil {
+					logger.V(5).Info("Failed to notify systemd watchdog, retrying", "error", err)
+					return false, nil
+				}
+				if !ack {
+					return false, fmt.Errorf("failed to notify systemd watchdog, notification not supported - (i.e. NOTIFY_SOCKET is unset)")
+				}
+
+				logger.V(5).Info("Watchdog plugin notified", "acknowledgment", ack, "state", daemon.SdNotifyWatchdog)
+				return true, nil
+			})
 			if err != nil {
-				logger.V(5).Info("Failed to notify systemd watchdog, retrying", "error", err)
-				return false, nil
+				logger.Error(err, "Failed to notify watchdog")
 			}
-			if !ack {
-				return false, fmt.Errorf("failed to notify systemd watchdog, notification not supported - (i.e. NOTIFY_SOCKET is unset)")
-			}
-
-			logger.V(5).Info("Watchdog plugin notified", "acknowledgment", ack, "state", daemon.SdNotifyWatchdog)
-			return true, nil
-		})
-		if err != nil {
-			logger.Error(err, "Failed to notify watchdog")
-		}
-	}, hc.interval)
+		}, hc.interval)
+	})
 }
 
 func (hc *healthChecker) doCheck() error {

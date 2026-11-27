@@ -17,11 +17,13 @@ limitations under the License.
 package metrics
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 
@@ -172,4 +174,88 @@ func TestCustomCollectorClearState(t *testing.T) {
 	if !reflect.DeepEqual(*benchmarkA, *benchmarkB) {
 		t.Fatal("custom collector state hasn't be fully cleared")
 	}
+}
+
+type runTestCollector struct {
+	testCustomCollector
+	value float64
+}
+
+func (c *runTestCollector) CollectWithStability(ch chan<- Metric) {
+	ch <- NewLazyConstMetric(c.descriptors[0], GaugeValue, c.value)
+}
+
+func (c *runTestCollector) Reset() {
+	c.value = 0
+}
+
+func TestCustomRegisterForRun(t *testing.T) {
+	r := makeKubeRegistry(BuildVersion())
+	also := prometheus.NewRegistry()
+	desc := NewDesc("run_value", "Run value", nil, nil, ALPHA, "")
+	newCollector := func(value float64) *runTestCollector {
+		return &runTestCollector{testCustomCollector: *newTestCustomCollector(desc), value: value}
+	}
+	assertGather := func(reg prometheus.Gatherer, want ...float64) {
+		t.Helper()
+		got, err := reg.Gather()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != len(want) {
+			t.Fatalf("gathered %v, want %d metric families", got, len(want))
+		}
+		if len(want) == 1 && (got[0].GetName() != "run_value" || got[0].GetMetric()[0].GetGauge().GetValue() != want[0]) {
+			t.Fatalf("gathered %v, want run_value %v", got, want[0])
+		}
+	}
+
+	first := newCollector(1)
+	stop, err := r.CustomRegisterForRun(first, also)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertGather(r, 1)
+	assertGather(also, 1)
+	r.Reset()
+	assertGather(r, 0)
+
+	// A first-registry conflict must not remove the original registration.
+	var conflict prometheus.AlreadyRegisteredError
+	if cleanup, err := r.CustomRegisterForRun(newCollector(3), also); cleanup != nil || !errors.As(err, &conflict) {
+		t.Fatalf("duplicate registration: cleanup returned = %t, err = %v", cleanup != nil, err)
+	}
+	assertGather(r, 0)
+	assertGather(also, 0)
+	stop()
+	assertGather(r)
+	assertGather(also)
+	first.value = 4
+	r.Reset()
+	if first.value != 4 || len(r.resettables) != 0 || len(r.stableCollectors) != 0 {
+		t.Fatal("stopped collector retained in registry tracking")
+	}
+
+	// A second-registry conflict must undo only the first registration.
+	existing := newCollector(2)
+	existing.Create(&r.version, existing)
+	also.MustRegister(existing)
+	if cleanup, err := r.CustomRegisterForRun(newCollector(3), also); cleanup != nil || !errors.As(err, &conflict) {
+		t.Fatalf("second registry conflict: cleanup returned = %t, err = %v", cleanup != nil, err)
+	}
+	assertGather(r)
+	assertGather(also, 2)
+	if len(r.resettables) != 0 || len(r.stableCollectors) != 0 {
+		t.Fatal("failed collector retained in registry tracking")
+	}
+	also.Unregister(existing)
+
+	stopNext, err := r.CustomRegisterForRun(newCollector(5), also)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopNext()
+	stop() // An old cleanup must never unregister a later run.
+	assertGather(r, 5)
+	assertGather(also, 5)
 }

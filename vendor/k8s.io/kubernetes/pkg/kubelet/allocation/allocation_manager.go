@@ -42,6 +42,7 @@ import (
 	"k8s.io/kubernetes/pkg/kubelet/lifecycle"
 	"k8s.io/kubernetes/pkg/kubelet/metrics"
 	"k8s.io/kubernetes/pkg/kubelet/status"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 )
 
 // podStatusManagerStateFile is the file name where status manager stores its state
@@ -200,7 +201,7 @@ func NewInMemoryManager(
 
 func (m *manager) Run(ctx context.Context) {
 	// Start a goroutine to periodically check for pending resizes and process them if needed.
-	go func() {
+	runlifecycle.GoForRun(ctx, func() {
 		logger := klog.FromContext(ctx)
 		for {
 			select {
@@ -214,7 +215,7 @@ func (m *manager) Run(ctx context.Context) {
 				return
 			}
 		}
-	}()
+	})
 }
 
 func (m *manager) RetryPendingResizes(ctx context.Context, trigger string) {

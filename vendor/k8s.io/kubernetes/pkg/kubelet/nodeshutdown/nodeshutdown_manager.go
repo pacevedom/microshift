@@ -33,6 +33,7 @@ import (
 	kubeletconfig "k8s.io/kubernetes/pkg/kubelet/apis/config"
 	"k8s.io/kubernetes/pkg/kubelet/eviction"
 	"k8s.io/kubernetes/pkg/kubelet/lifecycle"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 	"k8s.io/kubernetes/pkg/kubelet/volumemanager"
 	"k8s.io/utils/clock"
 )
@@ -212,6 +213,7 @@ func (m *podManager) killPods(ctx context.Context, activePods []*v1.Pod) error {
 				m.logger.Error(err, "Failed while waiting for all the volumes belonging to Pods in this group to unmount", "pods", podIdentifiers)
 			}
 		}()
+		runlifecycle.CleanupAfterRun(ctx, func() { <-doneCh })
 
 		select {
 		case <-doneCh:

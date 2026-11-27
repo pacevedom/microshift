@@ -39,6 +39,7 @@ import (
 	"k8s.io/kubernetes/pkg/kubelet/podcertificate"
 	"k8s.io/kubernetes/pkg/kubelet/secret"
 	"k8s.io/kubernetes/pkg/kubelet/token"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 	"k8s.io/kubernetes/pkg/volume"
 	"k8s.io/kubernetes/pkg/volume/util"
 	"k8s.io/kubernetes/pkg/volume/util/hostutil"
@@ -120,6 +121,11 @@ type kubeletVolumeHost struct {
 	csiDriversSynced          cache.InformerSynced
 }
 
+// KubeletRunContext returns the context owning this host's background work.
+func (kvh *kubeletVolumeHost) KubeletRunContext() context.Context {
+	return kvh.kubelet.runCtx
+}
+
 func (kvh *kubeletVolumeHost) SetKubeletError(err error) {
 	kvh.kubelet.runtimeState.setStorageState(err)
 }
@@ -183,7 +189,11 @@ func (kvh *kubeletVolumeHost) WaitForCacheSync() error {
 	}
 
 	synced := []cache.InformerSynced{kvh.csiDriversSynced}
-	if !cache.WaitForCacheSync(wait.NeverStop, synced...) {
+	stop := wait.NeverStop
+	if ctx := kvh.KubeletRunContext(); ctx != nil && runlifecycle.IsRunManaged(ctx) {
+		stop = ctx.Done()
+	}
+	if !cache.WaitForCacheSync(stop, synced...) {
 		logger.Info("Failed to wait for cache sync for CSIDriverLister")
 		return fmt.Errorf("failed to wait for cache sync for CSIDriverLister")
 	}

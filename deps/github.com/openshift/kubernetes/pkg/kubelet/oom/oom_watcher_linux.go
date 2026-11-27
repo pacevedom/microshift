@@ -21,11 +21,13 @@ package oom
 import (
 	"context"
 	"fmt"
+	"io"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 	"k8s.io/kubernetes/third_party/forked/cadvisor/oomparser"
 )
 
@@ -69,12 +71,22 @@ const (
 	recordEventContainerName = "/"
 )
 
+// Close releases the kernel log reader if kubelet never reached Start.
+func (ow *realWatcher) Close() error {
+	if source, ok := ow.oomStreamer.(io.Closer); ok {
+		return source.Close()
+	}
+	return nil
+}
+
 // Start watches for system oom's and records an event for every system oom encountered.
 func (ow *realWatcher) Start(ctx context.Context, ref *v1.ObjectReference) error {
-	outStream := make(chan *oomparser.OomInstance, 10)
-	go ow.oomStreamer.StreamOoms(ctx, outStream)
-
-	go func() {
+	runlifecycle.GoForRun(ctx, func() {
+		outStream := make(chan *oomparser.OomInstance, 10)
+		go func() {
+			defer close(outStream)
+			ow.oomStreamer.StreamOoms(ctx, outStream)
+		}()
 		logger := klog.FromContext(ctx)
 		defer runtime.HandleCrashWithContext(ctx)
 
@@ -92,7 +104,9 @@ func (ow *realWatcher) Start(ctx context.Context, ref *v1.ObjectReference) error
 				ow.recorder.WithLogger(logger).Eventf(ref, v1.EventTypeWarning, systemOOMEvent, "%s", eventMsg)
 			}
 		}
-		logger.Error(nil, "Unexpectedly stopped receiving OOM notifications")
-	}()
+		if ctx.Err() == nil {
+			logger.Error(nil, "Unexpectedly stopped receiving OOM notifications")
+		}
+	})
 	return nil
 }

@@ -44,6 +44,7 @@ import (
 	csitranslationplugins "k8s.io/csi-translation-lib/plugins"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/kubelet/util"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 	"k8s.io/kubernetes/pkg/volume"
 	"k8s.io/kubernetes/pkg/volume/csi/nodeinfomanager"
 	volumetypes "k8s.io/kubernetes/pkg/volume/util/types"
@@ -169,13 +170,13 @@ func (h *RegistrationHandler) RegisterPlugin(ctx context.Context, pluginName str
 	return nil
 }
 
-func updateCSIDriver(pluginName string) error {
+func updateCSIDriver(ctx context.Context, pluginName string) error {
 	csi, err := newCsiDriverClient(csiDriverName(pluginName))
 	if err != nil {
 		return fmt.Errorf("failed to create CSI client for driver %q: %w", pluginName, err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), csiTimeout)
+	ctx, cancel := context.WithTimeout(ctx, csiTimeout)
 	defer cancel()
 
 	driverNodeID, maxVolumePerNode, accessibleTopology, err := csi.NodeGetInfo(ctx)
@@ -223,7 +224,7 @@ func (p *csiPlugin) VerifyExhaustedResource(spec *volume.Spec) bool {
 
 	if isResourceExhaustError(attachment) {
 		klog.V(4).InfoS("Detected ResourceExhausted error for volume", "pluginName", pluginName, "volumeHandle", volumeHandle)
-		if err := updateCSIDriver(pluginName); err != nil {
+		if err := updateCSIDriver(ctx, pluginName); err != nil {
 			klog.ErrorS(err, "Failed to update CSIDriver", "pluginName", pluginName)
 		}
 		return true
@@ -361,7 +362,7 @@ func (p *csiPlugin) Init(host volume.VolumeHost) error {
 	return nil
 }
 
-func initializeCSINode(host volume.VolumeHost, csiDriverInformer cache.SharedIndexInformer, nim nodeinfomanager.Interface) error {
+func initializeCSINode(host volume.VolumeHost, csiDriverInformer cache.SharedIndexInformer, nodeInfoManager nodeinfomanager.Interface) error {
 	kvh, ok := host.(volume.KubeletVolumeHost)
 	if !ok {
 		klog.V(4).Info("Cast from VolumeHost to KubeletVolumeHost failed. Skipping CSINode initialization, not running on kubelet")
@@ -374,15 +375,32 @@ func initializeCSINode(host volume.VolumeHost, csiDriverInformer cache.SharedInd
 		return nil
 	}
 
+	ctx := context.Background()
+	if host, ok := kvh.(interface{ KubeletRunContext() context.Context }); ok {
+		if runCtx := host.KubeletRunContext(); runCtx != nil && runlifecycle.IsRunManaged(runCtx) {
+			ctx = runCtx
+			runlifecycle.CleanupAfterRun(ctx, func() {
+				csiDrivers.Clear()
+				csiNodeUpdaterVar = nil
+				nim = nil
+			})
+		}
+	}
 	kvh.SetKubeletError(errors.New("CSINode is not yet initialized"))
 
-	go func() {
+	runlifecycle.GoForRun(ctx, func() {
 		defer utilruntime.HandleCrash()
 
 		// First wait indefinitely to talk to Kube APIServer
 		nodeName := host.GetNodeName()
-		err := waitForAPIServerForever(kubeClient, nodeName)
+		err := waitForAPIServerForever(ctx, kubeClient, nodeName)
 		if err != nil {
+			if runlifecycle.IsRunManaged(ctx) {
+				if ctx.Err() == nil {
+					runlifecycle.FailRun(ctx, fmt.Errorf("failed to initialize CSINode while waiting for API server: %w", err))
+				}
+				return
+			}
 			klog.Fatalf("Failed to initialize CSINode while waiting for API server to report ok: %v", err)
 		}
 
@@ -394,9 +412,9 @@ func initializeCSINode(host volume.VolumeHost, csiDriverInformer cache.SharedInd
 			Factor:   8.0,
 			Jitter:   0.1,
 		}
-		err = wait.ExponentialBackoff(initBackoff, func() (bool, error) {
+		err = wait.ExponentialBackoffWithContext(ctx, initBackoff, func(context.Context) (bool, error) {
 			klog.V(4).Infof("Initializing migrated drivers on CSINode")
-			err := nim.InitializeCSINodeWithAnnotation()
+			err := nodeInfoManager.InitializeCSINodeWithAnnotation()
 			if err != nil {
 				kvh.SetKubeletError(fmt.Errorf("failed to initialize CSINode: %v", err))
 				klog.Errorf("Failed to initialize CSINode: %v", err)
@@ -413,9 +431,15 @@ func initializeCSINode(host volume.VolumeHost, csiDriverInformer cache.SharedInd
 			// using CSI for all Migrated volume plugins. Then all the CSINode initialization
 			// code can be dropped from Kubelet.
 			// Kill the Kubelet process and allow it to restart to retry initialization
+			if runlifecycle.IsRunManaged(ctx) {
+				if ctx.Err() == nil {
+					runlifecycle.FailRun(ctx, fmt.Errorf("failed to initialize CSINode after retrying: %w", err))
+				}
+				return
+			}
 			klog.Fatalf("Failed to initialize CSINode after retrying: %v", err)
 		}
-	}()
+	})
 
 	if utilfeature.DefaultFeatureGate.Enabled(features.MutableCSINodeAllocatableCount) && csiNodeUpdaterVar == nil {
 		if csiDriverInformer != nil {
@@ -424,7 +448,9 @@ func initializeCSINode(host volume.VolumeHost, csiDriverInformer cache.SharedInd
 			if err != nil {
 				klog.ErrorS(err, "Failed to create CSINodeUpdater")
 			} else {
-				go csiNodeUpdaterVar.Run()
+				updater := csiNodeUpdaterVar
+				updater.ctx = ctx
+				runlifecycle.GoForRun(ctx, updater.Run)
 			}
 		}
 	}
@@ -974,18 +1000,18 @@ func unregisterDriver(driverName string) error {
 
 // waitForAPIServerForever waits forever to get a CSINode instance as a proxy
 // for a healthy APIServer
-func waitForAPIServerForever(client clientset.Interface, nodeName types.NodeName) error {
+func waitForAPIServerForever(ctx context.Context, client clientset.Interface, nodeName types.NodeName) error {
 	var lastErr error
 	// Served object is discarded so no risk to have stale object with benefit to
 	// reduce the load on APIServer and etcd.
 	opts := meta.GetOptions{}
 	util.FromApiserverCache(&opts)
-	err := wait.PollImmediateInfinite(time.Second, func() (bool, error) {
+	err := wait.PollUntilContextCancel(ctx, time.Second, true, func(ctx context.Context) (bool, error) {
 		// Get a CSINode from API server to make sure 1) kubelet can reach API server
 		// and 2) it has enough permissions. Kubelet may have restricted permissions
 		// when it's bootstrapping TLS.
 		// https://kubernetes.io/docs/reference/access-authn-authz/kubelet-tls-bootstrapping/
-		_, lastErr = client.StorageV1().CSINodes().Get(context.TODO(), string(nodeName), opts)
+		_, lastErr = client.StorageV1().CSINodes().Get(ctx, string(nodeName), opts)
 		if lastErr == nil || apierrors.IsNotFound(lastErr) {
 			// API server contacted
 			return true, nil

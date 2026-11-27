@@ -55,6 +55,7 @@ import (
 	kubeletconfigv1 "k8s.io/kubernetes/pkg/kubelet/apis/config/v1"
 	kubeletconfigv1alpha1 "k8s.io/kubernetes/pkg/kubelet/apis/config/v1alpha1"
 	kubeletconfigv1beta1 "k8s.io/kubernetes/pkg/kubelet/apis/config/v1beta1"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 	"k8s.io/utils/clock"
 )
 
@@ -144,6 +145,35 @@ func RegisterCredentialProviderPlugins(pluginConfigPath, pluginBinDir string,
 	getServiceAccountToken getServiceAccountTokenFunc,
 	getServiceAccount GetServiceAccountFunc,
 ) error {
+	return loadCredentialProviderPlugins(pluginConfigPath, pluginBinDir, getServiceAccountToken, getServiceAccount, func(name string, p *pluginProvider) error {
+		registerCredentialProviderPlugin(name, p)
+		return nil
+	})
+}
+
+// RegisterCredentialProviderPluginsForRun releases the providers and their cached
+// service-account callbacks after an embedded kubelet run stops.
+func RegisterCredentialProviderPluginsForRun(ctx context.Context, pluginConfigPath, pluginBinDir string,
+	getServiceAccountToken getServiceAccountTokenFunc,
+	getServiceAccount GetServiceAccountFunc,
+) error {
+	if !runlifecycle.IsRunManaged(ctx) {
+		return RegisterCredentialProviderPlugins(pluginConfigPath, pluginBinDir, getServiceAccountToken, getServiceAccount)
+	}
+	return loadCredentialProviderPlugins(pluginConfigPath, pluginBinDir, getServiceAccountToken, getServiceAccount, func(name string, p *pluginProvider) error {
+		if err := tryRegisterCredentialProviderPlugin(name, p); err != nil {
+			return err
+		}
+		runlifecycle.CleanupAfterRun(ctx, func() { unregisterCredentialProviderPlugin(name, p) })
+		return nil
+	})
+}
+
+func loadCredentialProviderPlugins(pluginConfigPath, pluginBinDir string,
+	getServiceAccountToken getServiceAccountTokenFunc,
+	getServiceAccount GetServiceAccountFunc,
+	register func(string, *pluginProvider) error,
+) error {
 	if _, err := os.Stat(pluginBinDir); err != nil {
 		if os.IsNotExist(err) {
 			return fmt.Errorf("plugin binary directory %s did not exist", pluginBinDir)
@@ -186,7 +216,9 @@ func RegisterCredentialProviderPlugins(pluginConfigPath, pluginBinDir string,
 			return fmt.Errorf("error initializing plugin provider %s: %w", provider.Name, err)
 		}
 
-		registerCredentialProviderPlugin(provider.Name, plugin)
+		if err := register(provider.Name, plugin); err != nil {
+			return err
+		}
 	}
 
 	return nil

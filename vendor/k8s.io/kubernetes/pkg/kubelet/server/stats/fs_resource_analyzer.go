@@ -27,6 +27,7 @@ import (
 	"k8s.io/client-go/tools/record"
 
 	"k8s.io/klog/v2"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 )
 
 type statCache map[types.UID]*volumeStatCalculator
@@ -67,19 +68,24 @@ func (s *fsResourceAnalyzer) Start(ctx context.Context) {
 			return
 		}
 		logger.Info("Starting FS ResourceAnalyzer")
-		go wait.Forever(func() { s.updateCachedPodVolumeStats(logger) }, s.calcPeriod)
+		if !runlifecycle.IsRunManaged(ctx) {
+			ctx = context.WithoutCancel(ctx)
+		}
+		runlifecycle.GoForRun(ctx, func() {
+			wait.UntilWithContext(ctx, s.updateCachedPodVolumeStats, s.calcPeriod)
+		})
 	})
 }
 
 // updateCachedPodVolumeStats calculates and caches the PodVolumeStats for every Pod known to the kubelet.
-func (s *fsResourceAnalyzer) updateCachedPodVolumeStats(logger klog.Logger) {
+func (s *fsResourceAnalyzer) updateCachedPodVolumeStats(ctx context.Context) {
 	oldCache := s.cachedVolumeStats.Load().(statCache)
 	newCache := make(statCache)
 
 	// Copy existing entries to new map, creating/starting new entries for pods missing from the cache
 	for _, pod := range s.statsProvider.GetPods() {
 		if value, found := oldCache[pod.GetUID()]; !found {
-			newCache[pod.GetUID()] = newVolumeStatCalculator(s.statsProvider, s.calcPeriod, pod, s.eventRecorder).StartOnce(logger)
+			newCache[pod.GetUID()] = newVolumeStatCalculator(s.statsProvider, s.calcPeriod, pod, s.eventRecorder).startWithContext(ctx)
 		} else {
 			newCache[pod.GetUID()] = value
 		}

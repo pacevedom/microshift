@@ -17,6 +17,7 @@ limitations under the License.
 package config
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -31,6 +32,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	api "k8s.io/kubernetes/pkg/apis/core"
 	"k8s.io/kubernetes/pkg/kubelet/managed"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 	utilio "k8s.io/utils/io"
 )
 
@@ -50,6 +52,7 @@ type watchEvent struct {
 }
 
 type sourceFile struct {
+	ctx            context.Context
 	path           string
 	nodeName       types.NodeName
 	period         time.Duration
@@ -61,44 +64,58 @@ type sourceFile struct {
 
 // NewSourceFile watches a config file for changes.
 func NewSourceFile(logger klog.Logger, path string, nodeName types.NodeName, period time.Duration, updates chan<- sourceUpdate) {
+	NewSourceFileWithContext(klog.NewContext(context.Background(), logger), path, nodeName, period, updates)
+}
+
+// NewSourceFileWithContext watches a config file for the duration of a managed run.
+func NewSourceFileWithContext(ctx context.Context, path string, nodeName types.NodeName, period time.Duration, updates chan<- sourceUpdate) {
+	logger := klog.FromContext(ctx)
 	// "github.com/sigma/go-inotify" requires a path without trailing "/"
 	path = strings.TrimRight(path, string(os.PathSeparator))
 
 	config := newSourceFile(path, nodeName, period, updates)
 	logger.V(1).Info("Watching path", "path", path)
+	config.ctx = ctx
 	config.run(logger)
 }
 
 func newSourceFile(path string, nodeName types.NodeName, period time.Duration, updates chan<- sourceUpdate) *sourceFile {
-	send := func(objs []interface{}) {
-		var pods []*v1.Pod
-		for _, o := range objs {
-			pods = append(pods, o.(*v1.Pod))
-		}
-		updates <- sourceUpdate{Pods: pods}
-	}
-	store := cache.NewUndeltaStore(send, cache.MetaNamespaceKeyFunc)
-	return &sourceFile{
+	s := &sourceFile{
+		ctx:            context.Background(),
 		path:           path,
 		nodeName:       nodeName,
 		period:         period,
-		store:          store,
 		fileKeyMapping: map[string]string{},
 		updates:        updates,
 		watchEvents:    make(chan *watchEvent, eventBufferLen),
 	}
+	s.store = cache.NewUndeltaStore(func(objs []interface{}) {
+		var pods []*v1.Pod
+		for _, o := range objs {
+			pods = append(pods, o.(*v1.Pod))
+		}
+		sendUpdate(s.ctx, updates, sourceUpdate{Pods: pods})
+	}, cache.MetaNamespaceKeyFunc)
+	return s
 }
 
 func (s *sourceFile) run(logger klog.Logger) {
-	listTicker := time.NewTicker(s.period)
+	var stop <-chan struct{}
+	if runlifecycle.IsRunManaged(s.ctx) {
+		stop = s.ctx.Done()
+	}
 
-	go func() {
+	runlifecycle.GoForRun(s.ctx, func() {
+		listTicker := time.NewTicker(s.period)
+		defer listTicker.Stop()
 		// Read path immediately to speed up startup.
 		if err := s.listConfig(logger); err != nil {
 			logger.Error(err, "Unable to read config path", "path", s.path)
 		}
 		for {
 			select {
+			case <-stop:
+				return
 			case <-listTicker.C:
 				if err := s.listConfig(logger); err != nil {
 					logger.Error(err, "Unable to read config path", "path", s.path)
@@ -109,7 +126,7 @@ func (s *sourceFile) run(logger klog.Logger) {
 				}
 			}
 		}
-	}()
+	})
 
 	s.startWatch(logger)
 }
@@ -126,7 +143,7 @@ func (s *sourceFile) listConfig(logger klog.Logger) error {
 			return err
 		}
 		// Emit an update with an empty PodList to allow FileSource to be marked as seen
-		s.updates <- sourceUpdate{Pods: []*v1.Pod{}}
+		sendUpdate(s.ctx, s.updates, sourceUpdate{Pods: []*v1.Pod{}})
 		return fmt.Errorf("path does not exist, ignoring")
 	}
 
@@ -138,7 +155,7 @@ func (s *sourceFile) listConfig(logger klog.Logger) error {
 		}
 		if len(pods) == 0 {
 			// Emit an update with an empty PodList to allow FileSource to be marked as seen
-			s.updates <- sourceUpdate{Pods: pods}
+			sendUpdate(s.ctx, s.updates, sourceUpdate{Pods: pods})
 			return nil
 		}
 		return s.replaceStore(pods...)

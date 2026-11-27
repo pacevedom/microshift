@@ -290,8 +290,9 @@ type manager struct {
 	serverHealth   bool
 
 	// Context and cancel function for background goroutines.
-	ctx    context.Context
-	cancel func(err error)
+	ctx     context.Context
+	cancel  func(err error)
+	workers sync.WaitGroup
 
 	// the clientFn must only be accessed under the clientAccessLock
 	clientAccessLock sync.Mutex
@@ -414,7 +415,16 @@ func (m *manager) Stop() {
 
 // Start will start the background work of rotating the certificates.
 func (m *manager) Start() {
-	go m.run()
+	m.workers.Add(1)
+	go func() {
+		defer m.workers.Done()
+		m.run()
+	}()
+}
+
+// Wait waits for the background certificate rotation workers after Stop.
+func (m *manager) Wait() {
+	m.workers.Wait()
 }
 
 // run, in contrast to Start, blocks while the manager is running.
@@ -443,6 +453,8 @@ func (m *manager) run() {
 			defer timer.Stop()
 
 			select {
+			case <-ctx.Done():
+				return
 			case <-timer.C:
 				// unblock when deadline expires
 			case <-templateChanged:

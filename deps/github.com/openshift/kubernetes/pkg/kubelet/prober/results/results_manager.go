@@ -17,11 +17,13 @@ limitations under the License.
 package results
 
 import (
+	"context"
 	"sync"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 )
 
 // Manager provides a probe results cache and channel of updates.
@@ -91,13 +93,24 @@ type manager struct {
 	cache map[kubecontainer.ContainerID]Result
 	// channel of updates
 	updates chan Update
+	stop    <-chan struct{}
 }
 
 var _ Manager = &manager{}
 
 // NewManager creates and returns an empty results manager.
 func NewManager() Manager {
+	return NewManagerWithContext(context.Background())
+}
+
+// NewManagerWithContext creates a results manager whose sends stop with a managed kubelet run.
+func NewManagerWithContext(ctx context.Context) Manager {
+	var stop <-chan struct{}
+	if runlifecycle.IsRunManaged(ctx) {
+		stop = ctx.Done()
+	}
 	return &manager{
+		stop:    stop,
 		cache:   make(map[kubecontainer.ContainerID]Result),
 		updates: make(chan Update, 20),
 	}
@@ -112,7 +125,10 @@ func (m *manager) Get(id kubecontainer.ContainerID) (Result, bool) {
 
 func (m *manager) Set(id kubecontainer.ContainerID, result Result, pod *v1.Pod) {
 	if m.setInternal(id, result) {
-		m.updates <- Update{id, result, pod.UID}
+		select {
+		case m.updates <- Update{id, result, pod.UID}:
+		case <-m.stop:
+		}
 	}
 }
 

@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/klog/v2"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 	"k8s.io/kubernetes/pkg/kubelet/volumemanager/cache"
 	"k8s.io/kubernetes/pkg/volume/csi"
 )
@@ -89,7 +90,7 @@ func (m *manager) Run(ctx context.Context) {
 	registerHealthMetrics()
 	logger := klog.FromContext(ctx)
 	logger.Info("Starting CSI volume health manager", "probeInterval", m.probeInterval)
-	go wait.UntilWithContext(ctx, m.reconcile, m.probeInterval)
+	runlifecycle.GoForRun(ctx, func() { wait.UntilWithContext(ctx, m.reconcile, m.probeInterval) })
 	<-ctx.Done()
 	logger.Info("Shutting down CSI volume health manager")
 }

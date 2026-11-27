@@ -91,6 +91,24 @@ func CustomMustRegister(cs ...metrics.StableCollector) {
 	}
 }
 
+// CustomRegisterForRun registers a fresh stable collector in both global
+// registries, as CustomMustRegister does, and returns its cleanup.
+func CustomRegisterForRun(c metrics.StableCollector) (func(), error) {
+	return defaultRegistry.CustomRegisterForRun(c, prometheus.DefaultRegisterer)
+}
+
+// RegisterForRun registers a fresh metric in the legacy registry and returns
+// its cleanup. A hidden metric requires no cleanup.
+func RegisterForRun(c metrics.Registerable) (func(), error) {
+	return defaultRegistry.RegisterForRun(c)
+}
+
+// RawRegisterForRun registers a checked Prometheus collector in the legacy
+// registry and returns its cleanup. A nil (disabled) collector needs no cleanup.
+func RawRegisterForRun(c prometheus.Collector) (func(), error) {
+	return defaultRegistry.RawRegisterForRun(c)
+}
+
 // GetProcessStart return processStart value
 func GetProcessStart() time.Time {
 	return processStart

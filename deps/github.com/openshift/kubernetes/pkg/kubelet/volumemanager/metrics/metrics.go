@@ -17,10 +17,13 @@ limitations under the License.
 package metrics
 
 import (
+	"context"
 	"sync"
 
 	"k8s.io/component-base/metrics"
 	"k8s.io/component-base/metrics/legacyregistry"
+	kubeletmetrics "k8s.io/kubernetes/pkg/kubelet/metrics"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 	"k8s.io/kubernetes/pkg/kubelet/volumemanager/cache"
 	"k8s.io/kubernetes/pkg/volume"
 	volumeutil "k8s.io/kubernetes/pkg/volume/util"
@@ -38,7 +41,8 @@ const (
 )
 
 var (
-	registerMetrics sync.Once
+	registerMetrics          sync.Once
+	registerOperationMetrics sync.Once
 
 	totalVolumesDesc = metrics.NewDesc(
 		volumeManagerTotalVolumes,
@@ -93,8 +97,19 @@ func (v volumeCount) add(state, plugin string) {
 
 // Register registers Volume Manager metrics.
 func Register(asw cache.ActualStateOfWorld, dsw cache.DesiredStateOfWorld, pluginMgr *volume.VolumePluginMgr) {
-	registerMetrics.Do(func() {
-		legacyregistry.CustomMustRegister(&totalVolumesCollector{asw: asw, dsw: dsw, pluginMgr: pluginMgr})
+	RegisterWithContext(context.Background(), asw, dsw, pluginMgr)
+}
+
+// RegisterWithContext scopes instance collectors to a managed kubelet run.
+func RegisterWithContext(ctx context.Context, asw cache.ActualStateOfWorld, dsw cache.DesiredStateOfWorld, pluginMgr *volume.VolumePluginMgr) {
+	if runlifecycle.IsRunManaged(ctx) {
+		kubeletmetrics.RegisterRunCollectors(ctx, &totalVolumesCollector{asw: asw, dsw: dsw, pluginMgr: pluginMgr})
+	} else {
+		registerMetrics.Do(func() {
+			legacyregistry.CustomMustRegister(&totalVolumesCollector{asw: asw, dsw: dsw, pluginMgr: pluginMgr})
+		})
+	}
+	registerOperationMetrics.Do(func() {
 		legacyregistry.MustRegister(ReconstructVolumeOperationsTotal)
 		legacyregistry.MustRegister(ReconstructVolumeOperationsErrorsTotal)
 		legacyregistry.MustRegister(ForceCleanedFailedVolumeOperationsTotal)

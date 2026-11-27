@@ -67,13 +67,15 @@ type Message struct {
 
 // NewParser constructs a new parser with the given Options.
 func NewParser(opts ...Option) (Parser, error) {
-	f, err := os.Open("/dev/kmsg")
+	// Let Go poll /dev/kmsg so a concurrent Close interrupts an idle Read.
+	f, err := os.OpenFile("/dev/kmsg", os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
 
 	bootTime, err := getBootTime()
 	if err != nil {
+		_ = f.Close()
 		return nil, err
 	}
 	p := &parser{

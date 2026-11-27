@@ -60,6 +60,7 @@ import (
 	"k8s.io/kubernetes/pkg/kubelet/types"
 	kubeutil "k8s.io/kubernetes/pkg/kubelet/util"
 	"k8s.io/kubernetes/pkg/kubelet/util/format"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 	"k8s.io/kubernetes/pkg/util/tail"
 	volumeutil "k8s.io/kubernetes/pkg/volume/util"
 	"k8s.io/utils/buffer"
@@ -793,7 +794,7 @@ func (m *kubeGenericRuntimeManager) executePreStopHook(ctx context.Context, pod 
 
 	start := metav1.Now()
 	done := make(chan struct{})
-	go func() {
+	runlifecycle.GoForRun(ctx, func() {
 		defer close(done)
 		defer utilruntime.HandleCrashWithContext(ctx)
 		if _, err := m.runner.Run(ctx, containerID, pod, containerSpec, containerSpec.Lifecycle.PreStop); err != nil {
@@ -802,9 +803,14 @@ func (m *kubeGenericRuntimeManager) executePreStopHook(ctx context.Context, pod 
 			// do not record the message in the event so that secrets won't leak from the server.
 			m.recordContainerEvent(ctx, pod, containerSpec, containerID.ID, v1.EventTypeWarning, events.FailedPreStopHook, "PreStopHook failed")
 		}
-	}()
+	})
 
+	var runDone <-chan struct{}
+	if runlifecycle.IsRunManaged(ctx) {
+		runDone = ctx.Done()
+	}
 	select {
+	case <-runDone:
 	case <-time.After(time.Duration(gracePeriod) * time.Second):
 		logger.V(2).Info("PreStop hook not completed in grace period", "pod", klog.KObj(pod), "podUID", pod.UID,
 			"containerName", containerSpec.Name, "containerID", containerID.String(), "gracePeriod", gracePeriod)

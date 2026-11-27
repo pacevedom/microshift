@@ -56,3 +56,10 @@ func (c *fakeCache) UpdateTime(_ time.Time) {
 
 func (c *fakeCache) SetObservedTime(id types.UID, timestamp time.Time) {
 }
+
+func (c *fakeCache) GetNewerThanWithContext(ctx context.Context, id types.UID, minTime time.Time) (*container.PodStatus, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return c.GetNewerThan(id, minTime)
+}

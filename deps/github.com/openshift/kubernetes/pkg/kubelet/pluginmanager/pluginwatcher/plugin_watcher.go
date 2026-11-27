@@ -27,6 +27,7 @@ import (
 
 	"k8s.io/kubernetes/pkg/kubelet/pluginmanager/cache"
 	"k8s.io/kubernetes/pkg/kubelet/util"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 	utilfs "k8s.io/kubernetes/pkg/util/filesystem"
 )
 
@@ -69,7 +70,8 @@ func (w *Watcher) Start(ctx context.Context, stopCh <-chan struct{}) error {
 		logger.Error(err, "Failed to traverse plugin socket path", "path", w.path)
 	}
 
-	go func(fsWatcher *fsnotify.Watcher) {
+	runlifecycle.GoForRun(ctx, func() {
+		defer fsWatcher.Close()
 		for {
 			select {
 			case event := <-fsWatcher.Events:
@@ -89,11 +91,10 @@ func (w *Watcher) Start(ctx context.Context, stopCh <-chan struct{}) error {
 				}
 				continue
 			case <-stopCh:
-				w.fsWatcher.Close()
 				return
 			}
 		}
-	}(fsWatcher)
+	})
 
 	return nil
 }

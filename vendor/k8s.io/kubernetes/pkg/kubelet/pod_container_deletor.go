@@ -23,6 +23,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/klog/v2"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 )
 
 const (
@@ -44,19 +45,26 @@ func (a containerStatusbyCreatedList) Less(i, j int) bool {
 	return a[i].CreatedAt.After(a[j].CreatedAt)
 }
 
-func newPodContainerDeletor(logger klog.Logger, runtime kubecontainer.Runtime, containersToKeep int) *podContainerDeletor {
+func newPodContainerDeletor(ctx context.Context, runtime kubecontainer.Runtime, containersToKeep int) *podContainerDeletor {
 	buffer := make(chan kubecontainer.ContainerID, containerDeletorBufferLimit)
-	// Keep the container deletor worker detached from the main kubelet context tree
-	// while still propagating the caller's logger into DeleteContainer calls.
-	deleteCtx := klog.NewContext(context.TODO(), logger)
-	go wait.Until(func() {
-		for {
-			id := <-buffer
-			if err := runtime.DeleteContainer(deleteCtx, id); err != nil {
-				logger.Info("DeleteContainer returned error", "containerID", id, "err", err)
+	logger := klog.FromContext(ctx)
+	if !runlifecycle.IsRunManaged(ctx) {
+		ctx = context.WithoutCancel(ctx)
+	}
+	runlifecycle.GoForRun(ctx, func() {
+		wait.UntilWithContext(ctx, func(ctx context.Context) {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case id := <-buffer:
+					if err := runtime.DeleteContainer(ctx, id); err != nil {
+						logger.Info("DeleteContainer returned error", "containerID", id, "err", err)
+					}
+				}
 			}
-		}
-	}, 0, wait.NeverStop)
+		}, 0)
+	})
 
 	return &podContainerDeletor{
 		worker:           buffer,

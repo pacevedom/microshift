@@ -58,6 +58,7 @@ import (
 	"k8s.io/kubernetes/pkg/kubelet/config"
 	"k8s.io/kubernetes/pkg/kubelet/lifecycle"
 	"k8s.io/kubernetes/pkg/kubelet/pluginmanager"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 	schedulerframework "k8s.io/kubernetes/pkg/scheduler/framework"
 	"k8s.io/kubernetes/test/utils/ktesting"
 	"k8s.io/kubernetes/test/utils/ktesting/initoption"
@@ -124,6 +125,39 @@ func TestNewManagerImplStart(t *testing.T) {
 	// Stop should tolerate being called more than once.
 	err = cleanup(logger, m, p)
 	require.NoError(t, err)
+}
+
+func TestManagedDeviceManagerRestart(t *testing.T) {
+	if goruntime.GOOS != "linux" {
+		t.Skip("the managed kubelet lifecycle is Linux-only")
+	}
+	logger, tCtx := ktesting.NewTestContext(t)
+	socketDir, socketName, pluginSocketName, err := tmpSocketDir()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.RemoveAll(socketDir)) })
+
+	for range 2 {
+		runCtx, stop := runlifecycle.WithRunLifecycle(tCtx)
+		t.Cleanup(func() { require.NoError(t, stop()) })
+		m, err := newManagerImpl(logger, socketName, nil, topologymanager.NewFakeManager(logger))
+		require.NoError(t, err)
+		require.NoError(t, m.Start(runCtx, func() []*v1.Pod { return nil }, &sourcesReadyStub{}, containermap.NewContainerMap(), sets.New[string]()))
+
+		p := setupDevicePlugin(tCtx, t, []*pluginapi.Device{{ID: "device", Health: pluginapi.Healthy}}, pluginSocketName)
+		t.Cleanup(func() { require.NoError(t, p.Stop(logger)) })
+		require.NoError(t, p.Register(tCtx, socketName, testResourceName, ""))
+		require.Eventually(t, func() bool {
+			return len(m.GetAllocatableDevices(logger)[testResourceName]) == 1
+		}, 5*time.Second, 10*time.Millisecond)
+
+		// Stop with ListAndWatch still open. The next run uses the same
+		// socket and checkpoint while the old manager can no longer write.
+		require.NoError(t, stop())
+		_, err = os.Stat(socketName)
+		require.ErrorIs(t, err, os.ErrNotExist)
+		require.FileExists(t, m.checkpointFile())
+		require.NoError(t, p.Stop(logger))
+	}
 }
 
 func TestNewManagerImplStartProbeMode(t *testing.T) {
@@ -321,7 +355,7 @@ func setupDeviceManager(t *testing.T, devs []*pluginapi.Device, callback monitor
 
 	// test steady state, initialization where sourcesReady, containerMap and containerRunningSet
 	// are relevant will be tested with a different flow
-	err = w.Start(logger, activePods, &sourcesReadyStub{}, containermap.NewContainerMap(), sets.New[string]())
+	err = w.Start(klog.NewContext(context.Background(), logger), activePods, &sourcesReadyStub{}, containermap.NewContainerMap(), sets.New[string]())
 	require.NoError(t, err)
 
 	return w, updateChan

@@ -17,11 +17,14 @@ limitations under the License.
 package metrics
 
 import (
+	"context"
 	"sync"
 
 	"k8s.io/component-base/metrics"
 	"k8s.io/component-base/metrics/legacyregistry"
+	kubeletmetrics "k8s.io/kubernetes/pkg/kubelet/metrics"
 	"k8s.io/kubernetes/pkg/kubelet/pluginmanager/cache"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 )
 
 const (
@@ -56,9 +59,18 @@ func (pc pluginCount) add(state, pluginName string) {
 
 // Register registers Plugin Manager metrics.
 func Register(asw cache.ActualStateOfWorld, dsw cache.DesiredStateOfWorld) {
-	registerMetrics.Do(func() {
-		legacyregistry.CustomMustRegister(&totalPluginsCollector{asw: asw, dsw: dsw})
-	})
+	RegisterWithContext(context.Background(), asw, dsw)
+}
+
+// RegisterWithContext scopes instance collectors to a managed kubelet run.
+func RegisterWithContext(ctx context.Context, asw cache.ActualStateOfWorld, dsw cache.DesiredStateOfWorld) {
+	if runlifecycle.IsRunManaged(ctx) {
+		kubeletmetrics.RegisterRunCollectors(ctx, &totalPluginsCollector{asw: asw, dsw: dsw})
+	} else {
+		registerMetrics.Do(func() {
+			legacyregistry.CustomMustRegister(&totalPluginsCollector{asw: asw, dsw: dsw})
+		})
+	}
 }
 
 type totalPluginsCollector struct {

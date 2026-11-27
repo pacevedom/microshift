@@ -24,6 +24,7 @@ import (
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 	"k8s.io/kubernetes/pkg/credentialprovider"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
+	"k8s.io/kubernetes/pkg/kubelet/util/runlifecycle"
 )
 
 type pullResult struct {
@@ -54,7 +55,16 @@ func newParallelImagePuller(imageService kubecontainer.ImageService, maxParallel
 
 func (pip *parallelImagePuller) pullImage(ctx context.Context, spec kubecontainer.ImageSpec, credentials []credentialprovider.TrackedAuthConfig, pullChan chan<- pullResult, podSandboxConfig *runtimeapi.PodSandboxConfig) {
 	if pip.tokens != nil {
-		pip.tokens <- struct{}{}
+		var stop <-chan struct{}
+		if runlifecycle.IsRunManaged(ctx) {
+			stop = ctx.Done()
+		}
+		select {
+		case pip.tokens <- struct{}{}:
+		case <-stop:
+			pullChan <- pullResult{err: ctx.Err()}
+			return
+		}
 		defer func() { <-pip.tokens }()
 	}
 	startTime := time.Now()
@@ -81,9 +91,14 @@ type serialImagePuller struct {
 	pullRequests chan *imagePullRequest
 }
 
-func newSerialImagePuller(imageService kubecontainer.ImageService) imagePuller {
+func newSerialImagePuller(ctx context.Context, imageService kubecontainer.ImageService) imagePuller {
+	if !runlifecycle.IsRunManaged(ctx) {
+		ctx = context.WithoutCancel(ctx)
+	}
 	imagePuller := &serialImagePuller{imageService, make(chan *imagePullRequest, maxImagePullRequests)}
-	go wait.Until(imagePuller.processImagePullRequests, time.Second, wait.NeverStop)
+	runlifecycle.GoForRun(ctx, func() {
+		wait.UntilWithContext(ctx, imagePuller.processImagePullRequests, time.Second)
+	})
 	return imagePuller
 }
 
@@ -96,17 +111,32 @@ type imagePullRequest struct {
 }
 
 func (sip *serialImagePuller) pullImage(ctx context.Context, spec kubecontainer.ImageSpec, credentials []credentialprovider.TrackedAuthConfig, pullChan chan<- pullResult, podSandboxConfig *runtimeapi.PodSandboxConfig) {
-	sip.pullRequests <- &imagePullRequest{
+	request := &imagePullRequest{
 		ctx:              ctx,
 		spec:             spec,
 		credentials:      credentials,
 		pullChan:         pullChan,
 		podSandboxConfig: podSandboxConfig,
 	}
+	var stop <-chan struct{}
+	if runlifecycle.IsRunManaged(ctx) {
+		stop = ctx.Done()
+	}
+	select {
+	case sip.pullRequests <- request:
+	case <-stop:
+		pullChan <- pullResult{err: ctx.Err()}
+	}
 }
 
-func (sip *serialImagePuller) processImagePullRequests() {
-	for pullRequest := range sip.pullRequests {
+func (sip *serialImagePuller) processImagePullRequests(ctx context.Context) {
+	for {
+		var pullRequest *imagePullRequest
+		select {
+		case <-ctx.Done():
+			return
+		case pullRequest = <-sip.pullRequests:
+		}
 		startTime := time.Now()
 		imageRef, creds, err := sip.imageService.PullImage(pullRequest.ctx, pullRequest.spec, pullRequest.credentials, pullRequest.podSandboxConfig)
 		var size uint64
