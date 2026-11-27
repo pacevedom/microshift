@@ -309,8 +309,15 @@ outside the watched directories do not trigger a reload.
 
 Each check reads all config files, then compares the validated candidate with
 the last applied configuration. A `restart` struct tag names the direct service
-targets for a field. An untagged effective change rejects the entire live
-reload; unchanged effective settings do not cause a restart.
+targets for a field. A tag on a struct-valued section supplies a default to
+its descendants; a closer tag replaces, rather than adds to, that list. Use
+comma-separated names when a field needs more than one service. A `restart:"-"`
+tag opts a field out even when a parent has a tag. An effective change without
+a restart target rejects the entire reload.
+
+The reload plan reports changed option paths and deduplicates the targets
+across them. Pointers, slices, and maps are compared as whole options.
+Computed fields with `json:"-"` do not inherit restart tags.
 
 `microshift run` starts the watcher once the service manager is ready and cancels
 it before ordered shutdown. The coordinator passes the previous and candidate
