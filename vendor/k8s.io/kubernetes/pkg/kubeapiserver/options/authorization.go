@@ -18,6 +18,7 @@ package options
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -31,6 +32,7 @@ import (
 	authzconfig "k8s.io/apiserver/pkg/apis/apiserver"
 	genericoptions "k8s.io/apiserver/pkg/server/options"
 	versionedinformers "k8s.io/client-go/informers"
+	"k8s.io/kubernetes/openshift-kube-apiserver/enablement"
 	"k8s.io/kubernetes/pkg/kubeapiserver/authorizer"
 	authzmodes "k8s.io/kubernetes/pkg/kubeapiserver/authorizer/modes"
 )
@@ -236,6 +238,12 @@ func (o *BuiltInAuthorizationOptions) ToAuthorizationConfig(versionedInformerFac
 		if err != nil {
 			return nil, fmt.Errorf("failed to build authorization config: %s", err)
 		}
+	}
+
+	// A reloadable authorization file can add this authorizer after startup.
+	if openshiftConfig := enablement.OpenshiftConfig(); openshiftConfig != nil &&
+		(o.AuthorizationConfigurationFile != "" || slices.Contains(o.Modes, authzmodes.ModeMinimumKubeletVersion)) {
+		authorizer.SetMinimumKubeletVersion(openshiftConfig.MinimumKubeletVersion)
 	}
 
 	return &authorizer.Config{

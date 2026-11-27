@@ -187,18 +187,28 @@ func Run(ctx context.Context, opts options.CompletedOptions) error {
 
 	klog.InfoS("Golang settings", "GOGC", os.Getenv("GOGC"), "GOMAXPROCS", os.Getenv("GOMAXPROCS"), "GOTRACEBACK", os.Getenv("GOTRACEBACK"))
 
+	// Release the name on configuration failure; otherwise let the factory release it after its informers stop.
+	var cleanupInformers func()
 	if opts.InformerName == nil {
 		informerName, err := cache.NewInformerName("kube-apiserver")
 		if err != nil {
 			return err
 		}
 		opts.InformerName = informerName
+		cleanupInformers = informerName.Release
 	}
+	defer func() {
+		if cleanupInformers != nil {
+			cleanupInformers()
+		}
+	}()
 
 	config, err := NewConfig(opts)
 	if err != nil {
 		return err
 	}
+	cleanupInformers = config.KubeAPIs.ControlPlane.VersionedInformers.Shutdown
+
 	completed, err := config.Complete()
 	if err != nil {
 		return err
