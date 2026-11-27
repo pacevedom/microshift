@@ -36,7 +36,6 @@ import (
 	"github.com/openshift/library-go/pkg/operator/resource/resourcemerge"
 	kubecm "k8s.io/kubernetes/cmd/kube-controller-manager/app"
 
-	klog "k8s.io/klog/v2"
 	"sigs.k8s.io/yaml"
 )
 
@@ -132,47 +131,18 @@ func (s *KubeControllerManager) apply(ctx context.Context) error {
 
 func (s *KubeControllerManager) Run(ctx context.Context, ready chan<- struct{}, stopped chan<- struct{}) error {
 	defer close(stopped)
-	errorChannel := make(chan error, 1)
-
-	// run readiness check
-	go func() {
-		// This endpoint uses a self-signed certificate on purpose, we need to skip verification.
-		healthcheckStatus := util.RetryGet(ctx, "https://localhost:10257/healthz", cryptomaterial.CACertPath(cryptomaterial.KubeAPIServerLocalhostSigner(cryptomaterial.CertsDirectory(config.DataDir))))
-		if healthcheckStatus != 200 {
-			klog.Errorf("kube-controller-manager failed to start")
-			errorChannel <- errors.New("kube-controller-manager failed to start")
-		}
-
-		klog.Infof("%s is ready", s.Name())
-		close(ready)
-	}()
-
 	// Carrying a patch for NewControllerManagerCommand to use cmd.Context().Done()
 	// as the stop channel instead of the channel returned by SetupSignalHandler,
 	// which expects to be called at most once in a process.
 	cmd := kubecm.NewControllerManagerCommand()
 	cmd.SetArgs(s.args)
 
-	panicChannel := make(chan any, 1)
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				panicChannel <- r
-			}
-		}()
-		errorChannel <- cmd.ExecuteContext(ctx)
-	}()
-
-	if err := s.apply(ctx); err != nil {
-		return err
-	}
-
-	select {
-	case err := <-errorChannel:
-		return err
-	case perr := <-panicChannel:
-		panic(perr)
-	}
+	return util.RunWithReadiness(ctx, s.Name(), ready, cmd.ExecuteContext, func(ctx context.Context) error {
+		if util.RetryGet(ctx, "https://localhost:10257/healthz", cryptomaterial.CACertPath(cryptomaterial.KubeAPIServerLocalhostSigner(cryptomaterial.CertsDirectory(config.DataDir)))) != 200 {
+			return errors.New("kube-controller-manager failed to start")
+		}
+		return nil
+	}, s.apply)
 }
 
 func mergeAndConvertToArgs(overrides *kubecontrolplanev1.KubeControllerManagerConfig) ([]string, error) {

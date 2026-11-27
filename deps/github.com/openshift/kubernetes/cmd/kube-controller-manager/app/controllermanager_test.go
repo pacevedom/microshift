@@ -18,6 +18,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"regexp"
 	"strings"
 	"testing"
@@ -29,9 +30,13 @@ import (
 	"k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/apiserver/pkg/server/healthz"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/component-base/featuregate"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
+	"k8s.io/controller-manager/pkg/clientbuilder"
 	"k8s.io/klog/v2/ktesting"
+	"k8s.io/kubernetes/cmd/kube-controller-manager/app/config"
 	"k8s.io/kubernetes/cmd/kube-controller-manager/names"
 	"k8s.io/kubernetes/pkg/features"
 )
@@ -303,4 +308,29 @@ func runControllers(
 	}
 	RunControllers(ctx, controllerCtx, controllers, 0, 0)
 	return nil
+}
+
+type canceledMetadataClientBuilder struct {
+	clientbuilder.SimpleControllerClientBuilder
+}
+
+func (canceledMetadataClientBuilder) Config(string) (*rest.Config, error) {
+	return nil, context.Canceled
+}
+
+func TestCanceledControllerContextDoesNotReserveInformerName(t *testing.T) {
+	builder := canceledMetadataClientBuilder{clientbuilder.SimpleControllerClientBuilder{
+		ClientConfig: &rest.Config{Host: "https://localhost"},
+	}}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := CreateControllerContext(ctx, (&config.Config{}).Complete(), builder, builder)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("CreateControllerContext error = %v, want canceled", err)
+	}
+	name, err := cache.NewInformerName("kube-controller-manager")
+	if err != nil {
+		t.Fatalf("cannot reserve informer name after failed startup: %v", err)
+	}
+	name.Release()
 }

@@ -157,6 +157,10 @@ controller, and serviceaccounts controller.`,
 			}
 
 			if err := ShimForOpenShift(s, c); err != nil {
+				if c.SecureServing != nil {
+					c.SecureServing.Listener.Close()
+				}
+				c.EventBroadcaster.Shutdown()
 				fmt.Fprintf(os.Stderr, "%v\n", err)
 				return err
 			}
@@ -205,7 +209,19 @@ func ResyncPeriod(c *config.CompletedConfig) func() time.Duration {
 // Run runs the KubeControllerManagerOptions.
 func Run(ctx context.Context, c *config.CompletedConfig, stopCh2 <-chan struct{}) error {
 	logger := klog.FromContext(ctx)
-	stopCh := mergeCh(ctx.Done(), stopCh2)
+	stopCtx, cancelStop := context.WithCancel(ctx)
+	stopCh := mergeCh(stopCtx.Done(), stopCh2)
+	var serverStoppedCh, listenerStoppedCh <-chan struct{}
+	defer func() {
+		cancelStop()
+		if listenerStoppedCh != nil {
+			<-listenerStoppedCh
+			<-serverStoppedCh
+		} else if c.SecureServing != nil && c.SecureServing.Listener != nil {
+			// Config may have bound the listener before Serve took ownership.
+			c.SecureServing.Listener.Close()
+		}
+	}()
 
 	// To help debugging, immediately log version
 	logger.Info("Starting", "version", utilversion.Get())
@@ -223,9 +239,12 @@ func Run(ctx context.Context, c *config.CompletedConfig, stopCh2 <-chan struct{}
 	}
 	externalConfig.SetGroupVersionKind(configv1alpha1.SchemeGroupVersion.WithKind("KubeControllerManagerConfiguration"))
 
-	if cfgz, err := configz.New(ConfigzName); err != nil {
+	cfgz, err := configz.New(ConfigzName)
+	if err != nil {
 		return fmt.Errorf("unable to register configz: %w", err)
-	} else if err := cfgz.Set(externalConfig); err != nil {
+	}
+	defer configz.Delete(ConfigzName)
+	if err := cfgz.Set(externalConfig); err != nil {
 		return fmt.Errorf("unable to set configz: %w", err)
 	}
 
@@ -273,8 +292,8 @@ func Run(ctx context.Context, c *config.CompletedConfig, stopCh2 <-chan struct{}
 		}
 
 		handler := genericcontrollermanager.BuildHandlerChain(unsecuredMux, &c.Authorization, &c.Authentication)
-		// TODO: handle stoppedCh and listenerStoppedCh returned by c.SecureServing.Serve
-		if _, _, err := c.SecureServing.Serve(handler, 0, stopCh); err != nil {
+		serverStoppedCh, listenerStoppedCh, err = c.SecureServing.Serve(handler, 0, stopCh)
+		if err != nil {
 			return err
 		}
 	}
@@ -284,11 +303,20 @@ func Run(ctx context.Context, c *config.CompletedConfig, stopCh2 <-chan struct{}
 	saTokenControllerDescriptor := newServiceAccountTokenControllerDescriptor(rootClientBuilder)
 
 	run := func(ctx context.Context, controllerDescriptors map[string]*ControllerDescriptor) error {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
 		controllerContext, err := CreateControllerContext(ctx, c, rootClientBuilder, clientBuilder)
 		if err != nil {
 			logger.Error(err, "Error building controller context")
 			return err
 		}
+
+		// Building controllers can fail or be canceled before the factory starts.
+		// Shutdown still has to release the informer name in that case.
+		defer func() {
+			cancel()
+			controllerContext.InformerFactory.Shutdown()
+		}()
 
 		// Prepare all controllers in advance.
 		controllers, err := BuildControllers(ctx, controllerContext, controllerDescriptors, unsecuredMux, healthzHandler)
@@ -300,7 +328,6 @@ func Run(ctx context.Context, c *config.CompletedConfig, stopCh2 <-chan struct{}
 		// Start the informers.
 		stopCh := ctx.Done()
 		controllerContext.InformerFactory.Start(stopCh)
-		defer controllerContext.InformerFactory.Shutdown()
 		controllerContext.ObjectOrMetadataInformerFactory.Start(stopCh)
 		close(controllerContext.InformersStarted)
 
@@ -583,18 +610,6 @@ func CreateControllerContext(ctx context.Context, s *config.CompletedConfig, roo
 		return ControllerContext{}, fmt.Errorf("failed to create Kubernetes client for %q: %w", "shared-informers", err)
 	}
 
-	informerName, err := cache.NewInformerName("kube-controller-manager")
-	if err != nil {
-		return ControllerContext{}, fmt.Errorf("failed to create informer name: %w", err)
-	}
-
-	var sharedInformers informers.SharedInformerFactory
-	if InformerFactoryOverride == nil {
-		sharedInformers = informers.NewSharedInformerFactoryWithOptions(versionedClient, ResyncPeriod(s)(), informers.WithTransform(trim), informers.WithInformerName(informerName))
-	} else {
-		sharedInformers = InformerFactoryOverride
-	}
-
 	metadataConfig, err := rootClientBuilder.Config("metadata-informers")
 	if err != nil {
 		return ControllerContext{}, fmt.Errorf("failed to create metadata client config: %w", err)
@@ -617,6 +632,16 @@ func CreateControllerContext(ctx context.Context, s *config.CompletedConfig, roo
 	discoveryClient, err := rootClientBuilder.DiscoveryClient("controller-discovery")
 	if err != nil {
 		return ControllerContext{}, fmt.Errorf("failed to create discovery client: %w", err)
+	}
+
+	// Reserve the name only once the remaining setup cannot return an error.
+	sharedInformers := InformerFactoryOverride
+	if sharedInformers == nil {
+		informerName, err := cache.NewInformerName("kube-controller-manager")
+		if err != nil {
+			return ControllerContext{}, fmt.Errorf("failed to create informer name: %w", err)
+		}
+		sharedInformers = informers.NewSharedInformerFactoryWithOptions(versionedClient, ResyncPeriod(s)(), informers.WithTransform(trim), informers.WithInformerName(informerName))
 	}
 
 	cachedClient := cacheddiscovery.NewMemCacheClient(discoveryClient)

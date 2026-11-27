@@ -1,0 +1,123 @@
+diff --git a/deps/github.com/openshift/kubernetes/cmd/kube-controller-manager/app/controllermanager.go b/deps/github.com/openshift/kubernetes/cmd/kube-controller-manager/app/controllermanager.go
+--- a/deps/github.com/openshift/kubernetes/cmd/kube-controller-manager/app/controllermanager.go
++++ b/deps/github.com/openshift/kubernetes/cmd/kube-controller-manager/app/controllermanager.go
+@@ -303,12 +303,21 @@
+ 	saTokenControllerDescriptor := newServiceAccountTokenControllerDescriptor(rootClientBuilder)
+ 
+ 	run := func(ctx context.Context, controllerDescriptors map[string]*ControllerDescriptor) error {
++		ctx, cancel := context.WithCancel(ctx)
++		defer cancel()
+ 		controllerContext, err := CreateControllerContext(ctx, c, rootClientBuilder, clientBuilder)
+ 		if err != nil {
+ 			logger.Error(err, "Error building controller context")
+ 			return err
+ 		}
+ 
++		// Building controllers can fail or be canceled before the factory starts.
++		// Shutdown still has to release the informer name in that case.
++		defer func() {
++			cancel()
++			controllerContext.InformerFactory.Shutdown()
++		}()
++
+ 		// Prepare all controllers in advance.
+ 		controllers, err := BuildControllers(ctx, controllerContext, controllerDescriptors, unsecuredMux, healthzHandler)
+ 		if err != nil {
+@@ -319,7 +328,6 @@
+ 		// Start the informers.
+ 		stopCh := ctx.Done()
+ 		controllerContext.InformerFactory.Start(stopCh)
+-		defer controllerContext.InformerFactory.Shutdown()
+ 		controllerContext.ObjectOrMetadataInformerFactory.Start(stopCh)
+ 		close(controllerContext.InformersStarted)
+ 
+@@ -602,18 +610,6 @@
+ 		return ControllerContext{}, fmt.Errorf("failed to create Kubernetes client for %q: %w", "shared-informers", err)
+ 	}
+ 
+-	informerName, err := cache.NewInformerName("kube-controller-manager")
+-	if err != nil {
+-		return ControllerContext{}, fmt.Errorf("failed to create informer name: %w", err)
+-	}
+-
+-	var sharedInformers informers.SharedInformerFactory
+-	if InformerFactoryOverride == nil {
+-		sharedInformers = informers.NewSharedInformerFactoryWithOptions(versionedClient, ResyncPeriod(s)(), informers.WithTransform(trim), informers.WithInformerName(informerName))
+-	} else {
+-		sharedInformers = InformerFactoryOverride
+-	}
+-
+ 	metadataConfig, err := rootClientBuilder.Config("metadata-informers")
+ 	if err != nil {
+ 		return ControllerContext{}, fmt.Errorf("failed to create metadata client config: %w", err)
+@@ -638,6 +634,16 @@
+ 		return ControllerContext{}, fmt.Errorf("failed to create discovery client: %w", err)
+ 	}
+ 
++	// Reserve the name only once the remaining setup cannot return an error.
++	sharedInformers := InformerFactoryOverride
++	if sharedInformers == nil {
++		informerName, err := cache.NewInformerName("kube-controller-manager")
++		if err != nil {
++			return ControllerContext{}, fmt.Errorf("failed to create informer name: %w", err)
++		}
++		sharedInformers = informers.NewSharedInformerFactoryWithOptions(versionedClient, ResyncPeriod(s)(), informers.WithTransform(trim), informers.WithInformerName(informerName))
++	}
++
+ 	cachedClient := cacheddiscovery.NewMemCacheClient(discoveryClient)
+ 	restMapper := restmapper.NewDeferredDiscoveryRESTMapper(cachedClient)
+ 	go wait.Until(func() {
+diff --git a/deps/github.com/openshift/kubernetes/cmd/kube-controller-manager/app/controllermanager_test.go b/deps/github.com/openshift/kubernetes/cmd/kube-controller-manager/app/controllermanager_test.go
+--- a/deps/github.com/openshift/kubernetes/cmd/kube-controller-manager/app/controllermanager_test.go
++++ b/deps/github.com/openshift/kubernetes/cmd/kube-controller-manager/app/controllermanager_test.go
+@@ -18,6 +18,7 @@
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"regexp"
+ 	"strings"
+ 	"testing"
+@@ -29,9 +30,13 @@
+ 	"k8s.io/apimachinery/pkg/util/version"
+ 	"k8s.io/apiserver/pkg/server/healthz"
+ 	utilfeature "k8s.io/apiserver/pkg/util/feature"
++	"k8s.io/client-go/rest"
++	"k8s.io/client-go/tools/cache"
+ 	"k8s.io/component-base/featuregate"
+ 	featuregatetesting "k8s.io/component-base/featuregate/testing"
++	"k8s.io/controller-manager/pkg/clientbuilder"
+ 	"k8s.io/klog/v2/ktesting"
++	"k8s.io/kubernetes/cmd/kube-controller-manager/app/config"
+ 	"k8s.io/kubernetes/cmd/kube-controller-manager/names"
+ 	"k8s.io/kubernetes/pkg/features"
+ )
+@@ -304,3 +309,28 @@
+ 	RunControllers(ctx, controllerCtx, controllers, 0, 0)
+ 	return nil
+ }
++
++type canceledMetadataClientBuilder struct {
++	clientbuilder.SimpleControllerClientBuilder
++}
++
++func (canceledMetadataClientBuilder) Config(string) (*rest.Config, error) {
++	return nil, context.Canceled
++}
++
++func TestCanceledControllerContextDoesNotReserveInformerName(t *testing.T) {
++	builder := canceledMetadataClientBuilder{clientbuilder.SimpleControllerClientBuilder{
++		ClientConfig: &rest.Config{Host: "https://localhost"},
++	}}
++	ctx, cancel := context.WithCancel(t.Context())
++	cancel()
++	_, err := CreateControllerContext(ctx, (&config.Config{}).Complete(), builder, builder)
++	if !errors.Is(err, context.Canceled) {
++		t.Fatalf("CreateControllerContext error = %v, want canceled", err)
++	}
++	name, err := cache.NewInformerName("kube-controller-manager")
++	if err != nil {
++		t.Fatalf("cannot reserve informer name after failed startup: %v", err)
++	}
++	name.Release()
++}

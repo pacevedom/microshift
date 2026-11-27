@@ -1,0 +1,84 @@
+diff --git a/deps/github.com/openshift/kubernetes/cmd/kube-controller-manager/app/controllermanager.go b/deps/github.com/openshift/kubernetes/cmd/kube-controller-manager/app/controllermanager.go
+--- a/deps/github.com/openshift/kubernetes/cmd/kube-controller-manager/app/controllermanager.go
++++ b/deps/github.com/openshift/kubernetes/cmd/kube-controller-manager/app/controllermanager.go
+@@ -157,6 +157,10 @@ controller, and serviceaccounts controller.`,
+ 			}
+ 
+ 			if err := ShimForOpenShift(s, c); err != nil {
++				if c.SecureServing != nil {
++					c.SecureServing.Listener.Close()
++				}
++				c.EventBroadcaster.Shutdown()
+ 				fmt.Fprintf(os.Stderr, "%v\n", err)
+ 				return err
+ 			}
+@@ -205,7 +209,19 @@ func ResyncPeriod(c *config.CompletedConfig) func() time.Duration {
+ // Run runs the KubeControllerManagerOptions.
+ func Run(ctx context.Context, c *config.CompletedConfig, stopCh2 <-chan struct{}) error {
+ 	logger := klog.FromContext(ctx)
+-	stopCh := mergeCh(ctx.Done(), stopCh2)
++	stopCtx, cancelStop := context.WithCancel(ctx)
++	stopCh := mergeCh(stopCtx.Done(), stopCh2)
++	var serverStoppedCh, listenerStoppedCh <-chan struct{}
++	defer func() {
++		cancelStop()
++		if listenerStoppedCh != nil {
++			<-listenerStoppedCh
++			<-serverStoppedCh
++		} else if c.SecureServing != nil && c.SecureServing.Listener != nil {
++			// Config may have bound the listener before Serve took ownership.
++			c.SecureServing.Listener.Close()
++		}
++	}()
+ 
+ 	// To help debugging, immediately log version
+ 	logger.Info("Starting", "version", utilversion.Get())
+@@ -223,11 +239,14 @@ func Run(ctx context.Context, c *config.CompletedConfig, stopCh2 <-chan struct{}) error {
+ 	}
+ 	externalConfig.SetGroupVersionKind(configv1alpha1.SchemeGroupVersion.WithKind("KubeControllerManagerConfiguration"))
+ 
+-	if cfgz, err := configz.New(ConfigzName); err != nil {
++	cfgz, err := configz.New(ConfigzName)
++	if err != nil {
+ 		return fmt.Errorf("unable to register configz: %w", err)
+-	} else if err := cfgz.Set(externalConfig); err != nil {
++	}
++	defer configz.Delete(ConfigzName)
++	if err := cfgz.Set(externalConfig); err != nil {
+ 		return fmt.Errorf("unable to set configz: %w", err)
+ 	}
+ 
+ 	// start the localhost health monitor early so that it can be used by the LE client
+ 	if c.OpenShiftContext.PreferredHostHealthMonitor != nil {
+@@ -273,10 +292,10 @@ func Run(ctx context.Context, c *config.CompletedConfig, stopCh2 <-chan struct{}) error {
+ 		}
+ 
+ 		handler := genericcontrollermanager.BuildHandlerChain(unsecuredMux, &c.Authorization, &c.Authentication)
+-		// TODO: handle stoppedCh and listenerStoppedCh returned by c.SecureServing.Serve
+-		if _, _, err := c.SecureServing.Serve(handler, 0, stopCh); err != nil {
++		serverStoppedCh, listenerStoppedCh, err = c.SecureServing.Serve(handler, 0, stopCh)
++		if err != nil {
+ 			return err
+ 		}
+ 	}
+ 
+ 	clientBuilder, rootClientBuilder := createClientBuilders(c)
+diff --git a/deps/github.com/openshift/kubernetes/cmd/kube-controller-manager/app/options/options.go b/deps/github.com/openshift/kubernetes/cmd/kube-controller-manager/app/options/options.go
+--- a/deps/github.com/openshift/kubernetes/cmd/kube-controller-manager/app/options/options.go
++++ b/deps/github.com/openshift/kubernetes/cmd/kube-controller-manager/app/options/options.go
+@@ -543,9 +543,15 @@ func (s KubeControllerManagerOptions) Config(ctx context.Context, allControllers []string, disabledByDefaultControllers []string, controllerAliases map[string]string) (*kubecontrollerconfig.Config, error) {
+ 		ControllerShutdownTimeout: s.ControllerShutdownTimeout,
+ 		ComponentGlobalsRegistry:  s.ComponentGlobalsRegistry,
+ 	}
++	ownsListener := s.SecureServing != nil && s.SecureServing.Listener == nil
+ 	if err := s.ApplyTo(c, allControllers, disabledByDefaultControllers, controllerAliases); err != nil {
++		if ownsListener && c.SecureServing != nil {
++			c.SecureServing.Listener.Close()
++			s.SecureServing.Listener = nil
++		}
++		eventBroadcaster.Shutdown()
+ 		return nil, err
+ 	}
+ 	metricsfeatures.ApplyFeatureGates(utilfeature.DefaultMutableFeatureGate)
+ 	s.Metrics.Apply()
+ 

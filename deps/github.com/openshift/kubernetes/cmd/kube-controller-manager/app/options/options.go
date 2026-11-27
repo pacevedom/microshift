@@ -543,7 +543,13 @@ func (s KubeControllerManagerOptions) Config(ctx context.Context, allControllers
 		ControllerShutdownTimeout: s.ControllerShutdownTimeout,
 		ComponentGlobalsRegistry:  s.ComponentGlobalsRegistry,
 	}
+	ownsListener := s.SecureServing != nil && s.SecureServing.Listener == nil
 	if err := s.ApplyTo(c, allControllers, disabledByDefaultControllers, controllerAliases); err != nil {
+		if ownsListener && c.SecureServing != nil {
+			c.SecureServing.Listener.Close()
+			s.SecureServing.Listener = nil
+		}
+		eventBroadcaster.Shutdown()
 		return nil, err
 	}
 	metricsfeatures.ApplyFeatureGates(utilfeature.DefaultMutableFeatureGate)
