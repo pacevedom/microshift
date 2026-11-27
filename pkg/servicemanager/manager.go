@@ -15,9 +15,26 @@ import (
 )
 
 type serviceRun struct {
+	ctx     context.Context
 	cancel  context.CancelFunc
 	ready   <-chan struct{}
 	stopped <-chan struct{}
+
+	// Published by closing stopped, after Run returns and teardown ends.
+	err       error
+	succeeded bool
+}
+
+func (run *serviceRun) isReady() bool {
+	if !sigchannel.IsClosed(run.ready) {
+		return false
+	}
+	if run.ctx.Err() == nil && !sigchannel.IsClosed(run.stopped) {
+		return true
+	}
+	// A one-shot prerequisite can satisfy readiness after completing on its
+	// own, but a failed or explicitly canceled run cannot.
+	return sigchannel.IsClosed(run.stopped) && run.succeeded
 }
 
 type ServiceManager struct {
@@ -27,9 +44,10 @@ type ServiceManager struct {
 
 	errChan chan error
 
-	stopMu sync.Mutex   // Serializes stop operations.
-	runsMu sync.RWMutex // Protects the current runs.
-	runs   map[string]serviceRun
+	stopMu sync.Mutex   // Serializes stops.
+	runsMu sync.RWMutex // Protects run publication; held for reading during a stop.
+	runCtx context.Context
+	runs   map[string]*serviceRun
 }
 
 func NewServiceManager(startRec *startuprecorder.StartupRecorder) *ServiceManager {
@@ -64,6 +82,100 @@ func (m *ServiceManager) AddService(s Service) error {
 	m.services = append(m.services, s)
 	m.serviceMap[s.Name()] = s
 	return nil
+}
+
+// StartService starts only the named, stopped service with the supplied
+// validated configuration. It requires boot to have finished and the service's
+// direct dependencies to be ready or to have completed successfully after
+// signaling readiness. It does not start dependencies or dependents.
+//
+// The caller's context bounds preparation and the wait for readiness. If it
+// expires while starting, the manager requests a stop and continues tracking
+// teardown. After a successful start the service lives under the manager's
+// context, independently of the caller's context.
+func (m *ServiceManager) StartService(ctx context.Context, name string, cfg *config.Config) error {
+	if cfg == nil {
+		return fmt.Errorf("starting service %q requires a configuration", name)
+	}
+	m.runsMu.RLock()
+	service, err := m.startableService(ctx, name)
+	m.runsMu.RUnlock()
+	if err != nil {
+		return err
+	}
+
+	// Preparation does not affect live runs. Do it outside the lock so a stop
+	// is not delayed by configuration I/O, then recheck before publishing.
+	runner, err := service.PrepareRun(ctx, cfg)
+	if err != nil {
+		return fmt.Errorf("prepare service %q: %w", name, err)
+	}
+	run, err := m.launchStoppedService(ctx, service, runner)
+	if err != nil {
+		return err
+	}
+
+	select {
+	case <-ctx.Done():
+	case <-run.ctx.Done():
+	case <-run.ready:
+	case <-run.stopped:
+	}
+	if err := ctx.Err(); err != nil {
+		run.cancel()
+		return fmt.Errorf("starting service %q: %w", name, err)
+	}
+	if run.isReady() {
+		return nil
+	}
+	if sigchannel.IsClosed(run.stopped) {
+		if run.err != nil {
+			return fmt.Errorf("starting service %q: %w", name, run.err)
+		}
+	} else if err := run.ctx.Err(); err != nil {
+		return fmt.Errorf("starting service %q: %w", name, err)
+	}
+	return fmt.Errorf("service %q stopped before becoming ready", name)
+}
+
+// startableService must be called with runsMu held.
+func (m *ServiceManager) startableService(ctx context.Context, name string) (Service, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("starting service %q: %w", name, err)
+	}
+	if m.runCtx == nil {
+		return nil, fmt.Errorf("services are not ready")
+	}
+	if err := m.runCtx.Err(); err != nil {
+		return nil, fmt.Errorf("starting service %q: service manager is shutting down: %w", name, err)
+	}
+	service, ok := m.serviceMap[name]
+	if !ok {
+		return nil, fmt.Errorf("unknown service %q", name)
+	}
+	if !sigchannel.IsClosed(m.runs[name].stopped) {
+		return nil, fmt.Errorf("service %q is still running or stopping", name)
+	}
+	for _, dependency := range service.Dependencies() {
+		if !m.runs[dependency].isReady() {
+			return nil, fmt.Errorf("cannot start service %q: dependency %q is not ready", name, dependency)
+		}
+	}
+	return service, nil
+}
+
+func (m *ServiceManager) launchStoppedService(ctx context.Context, service Service, runner Runner) (*serviceRun, error) {
+	if !m.runsMu.TryLock() {
+		return nil, fmt.Errorf("a service lifecycle operation is already in progress")
+	}
+	defer m.runsMu.Unlock()
+	name := service.Name()
+	if _, err := m.startableService(ctx, name); err != nil {
+		return nil, err
+	}
+	run := m.asyncRun(m.runCtx, service, runner, false)
+	m.runs[name] = run
+	return run, nil
 }
 
 // StopAll stops all registered services in reverse dependency order after
@@ -189,13 +301,14 @@ func (m *ServiceManager) Run(ctx context.Context, cfg *config.Config, ready chan
 	defer close(stopped)
 
 	m.startRec.ServiceCount = len(m.services)
-	runs := make(map[string]serviceRun, len(m.services))
+	runs := make(map[string]*serviceRun, len(m.services))
 	if err := m.startServices(ctx, cfg, runs); err != nil {
 		waitForStops(runs)
 		return err
 	}
 
 	m.runsMu.Lock()
+	m.runCtx = ctx
 	m.runs = runs
 	m.runsMu.Unlock()
 	close(ready)
@@ -203,13 +316,16 @@ func (m *ServiceManager) Run(ctx context.Context, cfg *config.Config, ready chan
 	// Scoped stops may leave no running services. Keep the manager available
 	// until its parent requests shutdown, then wait for the current runs.
 	<-ctx.Done()
+	// Synchronize with any launch that passed its context check before
+	// cancellation. No new run can be published after this point.
 	m.runsMu.RLock()
-	defer m.runsMu.RUnlock()
-	waitForStops(m.runs)
+	runs = m.runs
+	m.runsMu.RUnlock()
+	waitForStops(runs)
 	return ctx.Err()
 }
 
-func (m *ServiceManager) startServices(ctx context.Context, cfg *config.Config, runs map[string]serviceRun) error {
+func (m *ServiceManager) startServices(ctx context.Context, cfg *config.Config, runs map[string]*serviceRun) error {
 	// Prepare all runners before starting any of them so a bad configuration
 	// cannot leave the process partly started.
 	prepared := make([]Runner, len(m.services))
@@ -234,7 +350,7 @@ func (m *ServiceManager) startServices(ctx context.Context, cfg *config.Config, 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		runs[service.Name()] = m.asyncRun(ctx, service, prepared[i])
+		runs[service.Name()] = m.asyncRun(ctx, service, prepared[i], true)
 	}
 
 	for _, run := range runs {
@@ -253,56 +369,73 @@ func waitForReady(ctx context.Context, ready <-chan struct{}) error {
 	return ctx.Err()
 }
 
-func waitForStops(runs map[string]serviceRun) {
+func waitForStops(runs map[string]*serviceRun) {
 	for _, run := range runs {
 		<-run.stopped
 	}
 }
 
-func (m *ServiceManager) asyncRun(ctx context.Context, service Service, runner Runner) serviceRun {
-	ctx, cancel := context.WithCancel(ctx)
-	ready, stopped := make(chan struct{}), make(chan struct{})
+func (m *ServiceManager) asyncRun(parent context.Context, service Service, runner Runner, boot bool) *serviceRun {
+	ctx, cancel := context.WithCancel(parent)
+	ready, runnerStopped, stopped := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	run := &serviceRun{ctx: ctx, cancel: cancel, ready: ready, stopped: stopped}
+	name := service.Name()
 
-	klog.WithMicroshiftLoggerComponent(service.Name(), func() {
+	klog.WithMicroshiftLoggerComponent(name, func() {
 		go func() {
-			defer cancel()
+			klog.InfoS("SERVICE STARTING", "service", name)
+			svcStart := time.Now()
 			defer func() {
 				if r := recover(); r != nil {
-					klog.Errorf("%s panicked: %s trace: %s.", service.Name(), r, debug.Stack())
-					klog.Error("Stopping MicroShift")
-					m.errChan <- fmt.Errorf("service %q panicked: %v", service.Name(), r)
-					if !sigchannel.IsClosed(stopped) {
-						close(stopped)
+					run.err = fmt.Errorf("panicked: %v", r)
+					klog.Errorf("%s panicked: %v trace: %s.", name, r, debug.Stack())
+				} else if !sigchannel.IsClosed(runnerStopped) {
+					// A returned runner no longer owns a live context, but
+					// teardown may still be in progress.
+					cancel()
+					<-runnerStopped
+				}
+				run.succeeded = run.err == nil && ctx.Err() == nil
+				failed := run.err != nil && !errors.Is(run.err, context.Canceled)
+				// Before runtime readiness the caller gets the failure.
+				// Boot failures and failures of ready services are fatal.
+				fatal := failed && (boot || sigchannel.IsClosed(ready))
+				switch {
+				case fatal:
+					klog.ErrorS(run.err, "SERVICE FAILED - stopping MicroShift", "service", name, "since-start", time.Since(svcStart))
+				case failed:
+					klog.ErrorS(run.err, "SERVICE START FAILED", "service", name, "since-start", time.Since(svcStart))
+				default:
+					klog.InfoS("SERVICE COMPLETED", "service", name, "since-start", time.Since(svcStart))
+				}
+				klog.InfoS("SERVICE STOPPED", "service", name, "since-start", time.Since(svcStart))
+				close(stopped)
+				cancel()
+				if fatal {
+					select {
+					case m.errChan <- fmt.Errorf("service %q failed: %w", name, run.err):
+					case <-parent.Done():
 					}
 				}
 			}()
 
-			klog.InfoS("SERVICE STARTING", "service", service.Name())
-			svcStart := time.Now()
-			go func() {
-				select {
-				case <-ready:
-				case <-ctx.Done():
-					if !sigchannel.IsClosed(ready) {
-						return
+			if boot {
+				go func() {
+					select {
+					case <-ready:
+					case <-ctx.Done():
+						if !sigchannel.IsClosed(ready) {
+							return
+						}
 					}
-				}
-				m.startRec.ServiceReady(service.Name(), service.Dependencies(), svcStart)
-			}()
-			go func() {
-				<-stopped
-				klog.InfoS("SERVICE STOPPED", "service", service.Name(), "since-start", time.Since(svcStart))
-			}()
-
-			if err := runner.Run(ctx, ready, stopped); err != nil && !errors.Is(err, context.Canceled) {
-				klog.ErrorS(err, "SERVICE FAILED - stopping MicroShift", "service", service.Name(), "since-start", time.Since(svcStart))
-				m.errChan <- fmt.Errorf("service %q failed: %w", service.Name(), err)
-			} else {
-				klog.InfoS("SERVICE COMPLETED", "service", service.Name(), "since-start", time.Since(svcStart))
+					m.startRec.ServiceReady(name, service.Dependencies(), svcStart)
+				}()
 			}
+
+			run.err = runner.Run(ctx, ready, runnerStopped)
 		}()
 	})
-	return serviceRun{cancel: cancel, ready: ready, stopped: stopped}
+	return run
 }
 
 //---- topological sorting of directed acyclic graphs via DFS traversal -----

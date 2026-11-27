@@ -162,6 +162,162 @@ func TestRunStaysAvailableAfterScopedStop(t *testing.T) {
 	})
 }
 
+func TestStartServiceInIsolation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := NewServiceManager(startuprecorder.New())
+		require.NoError(t, m.AddService(NewGenericService("initializer", nil, func(_ context.Context, ready, stopped chan<- struct{}) error {
+			defer close(stopped)
+			close(ready)
+			return nil
+		})))
+		runUntilCanceled := func(ctx context.Context, ready, stopped chan<- struct{}) error {
+			defer close(stopped)
+			close(ready)
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		require.NoError(t, m.AddService(NewGenericService("prerequisite", nil, runUntilCanceled)))
+		type invocation struct {
+			ctx   context.Context
+			limit uint64
+		}
+		invocations := make(chan invocation, 2)
+		allowReady := make(chan struct{})
+		require.NoError(t, m.AddService(preparingService{
+			GenericService: NewGenericService("target", []string{"initializer", "prerequisite"}, nil),
+			prepare: func(cfg *config.Config) (Runner, error) {
+				limit := cfg.Etcd.MemoryLimitMB
+				return RunFunc(func(ctx context.Context, ready, stopped chan<- struct{}) error {
+					defer close(stopped)
+					invocations <- invocation{ctx: ctx, limit: limit}
+					if limit == 512 {
+						select {
+						case <-allowReady:
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					}
+					close(ready)
+					<-ctx.Done()
+					return ctx.Err()
+				}), nil
+			},
+		}))
+		descendants := make(chan context.Context, 2)
+		require.NoError(t, m.AddService(NewGenericService("descendant", []string{"target"}, func(ctx context.Context, ready, stopped chan<- struct{}) error {
+			descendants <- ctx
+			return runUntilCanceled(ctx, ready, stopped)
+		})))
+
+		cfg := &config.Config{}
+		cfg.Etcd.MemoryLimitMB = 256
+		nextCfg := &config.Config{}
+		nextCfg.Etcd.MemoryLimitMB = 512
+		parent, cancelParent := context.WithCancel(t.Context())
+		defer cancelParent()
+		ready, stopped := make(chan struct{}), make(chan struct{})
+		go func() { _ = m.Run(parent, cfg, ready, stopped) }()
+		<-ready
+		original, descendant := <-invocations, <-descendants
+
+		require.ErrorContains(t, m.StartService(t.Context(), "target", cfg), "still running or stopping")
+		require.NoError(t, m.StopServices(t.Context(), "target", "prerequisite"))
+		require.ErrorIs(t, original.ctx.Err(), context.Canceled)
+		require.ErrorContains(t, m.StartService(t.Context(), "target", nextCfg), `dependency "prerequisite" is not ready`)
+		require.NoError(t, m.StartService(t.Context(), "prerequisite", cfg))
+
+		req, cancelReq := context.WithCancel(t.Context())
+		defer cancelReq()
+		result := make(chan error, 1)
+		go func() { result <- m.StartService(req, "target", nextCfg) }()
+		replacement := <-invocations
+		require.Equal(t, uint64(512), replacement.limit)
+		synctest.Wait()
+		select {
+		case err := <-result:
+			t.Fatalf("StartService returned before replacement readiness: %v", err)
+		default:
+		}
+		close(allowReady)
+		require.NoError(t, <-result)
+		cancelReq()
+		require.NoError(t, replacement.ctx.Err(), "successful start remains live after the request ends")
+		require.NoError(t, descendant.Err(), "starting the target must leave its descendant alone")
+		require.Empty(t, descendants, "starting the target must not relaunch its descendant")
+
+		require.NoError(t, m.StopAll(t.Context()))
+		require.ErrorIs(t, replacement.ctx.Err(), context.Canceled, "StopAll must stop the replacement run")
+		cancelParent()
+		<-stopped
+	})
+}
+
+func TestStartServiceUnreadyRun(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "request canceled", err: context.Canceled},
+		{name: "runner failed", err: errors.New("could not initialize")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := NewServiceManager(startuprecorder.New())
+				cfg := &config.Config{}
+				failCfg := &config.Config{}
+				launch, fail := make(chan struct{}), make(chan struct{})
+				require.NoError(t, m.AddService(preparingService{
+					GenericService: NewGenericService("target", nil, nil),
+					prepare: func(cfg *config.Config) (Runner, error) {
+						return RunFunc(func(ctx context.Context, ready, stopped chan<- struct{}) error {
+							defer close(stopped)
+							if cfg == failCfg {
+								close(launch)
+								select {
+								case <-fail:
+									return tc.err
+								case <-ctx.Done():
+									return ctx.Err()
+								}
+							}
+							close(ready)
+							<-ctx.Done()
+							return ctx.Err()
+						}), nil
+					},
+				}))
+				parent, cancelParent := context.WithCancel(t.Context())
+				defer cancelParent()
+				ready, stopped := make(chan struct{}), make(chan struct{})
+				go func() { _ = m.Run(parent, cfg, ready, stopped) }()
+				<-ready
+				require.NoError(t, m.StopServices(t.Context(), "target"))
+
+				req, cancelReq := context.WithCancel(t.Context())
+				defer cancelReq()
+				result := make(chan error, 1)
+				go func() { result <- m.StartService(req, "target", failCfg) }()
+				<-launch
+				if tc.err == context.Canceled {
+					cancelReq()
+				} else {
+					close(fail)
+				}
+				require.ErrorIs(t, <-result, tc.err)
+				synctest.Wait()
+				select {
+				case err := <-m.ErrChan():
+					t.Fatalf("an unready runtime start must not shut down MicroShift: %v", err)
+				default:
+				}
+				require.NoError(t, m.StartService(t.Context(), "target", cfg), "a failed start must leave the service restartable")
+				cancelParent()
+				<-stopped
+			})
+		})
+	}
+}
+
 func TestRunCancellation(t *testing.T) {
 	var wg sync.WaitGroup
 	defer wg.Wait()

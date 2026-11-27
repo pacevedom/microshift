@@ -134,6 +134,8 @@ After startup, `ServiceManager.StopServices` can stop an explicit set of registe
 
 Every service run has its own child context and readiness and completion channels. Canceling the child requests a stop; the completion channel signals that teardown finished. Readiness belongs to that run only: it is not reset or treated as proof that the service is still running. The manager stays available after scoped stops, even if no services are left running, and waits for its current runs to finish when the shared parent context is canceled.
 
+`ServiceManager.StartService(ctx, name, cfg)` starts a single stopped service after boot. It prepares a new runner from the supplied validated configuration and waits for that run to signal readiness. Direct prerequisites must be ready or have completed successfully after signaling readiness; a stopped or failed prerequisite does not qualify. The call does not start prerequisites or dependents. Canceling the request before startup succeeds requests teardown of the new run, while a successful run remains tied to the manager's lifetime. A runtime start failure before readiness is returned to the caller, without triggering process-wide shutdown.
+
 ## Certificate Renewal Transactions
 
 The renewal CLI stages new certificates without replacing active files.
