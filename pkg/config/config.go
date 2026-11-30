@@ -66,7 +66,7 @@ type Config struct {
 	// +kubebuilder:validation:Schemaless
 	Kubelet map[string]any `json:"kubelet" restart:"kubelet"`
 
-	GenericDevicePlugin GenericDevicePlugin `json:"genericDevicePlugin"`
+	GenericDevicePlugin GenericDevicePlugin `json:"genericDevicePlugin" restart:"generic-device-plugin"`
 
 	C2CC C2CC `json:"clusterToCluster"`
 
