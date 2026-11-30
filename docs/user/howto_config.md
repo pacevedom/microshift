@@ -703,3 +703,18 @@ The following changes can be applied without restarting the MicroShift process:
 If the same edit changes a setting that does not support live reload, none of
 the edits are applied live. The MicroShift journal reports whether reload was
 applied, rejected, or failed.
+
+For a supported configuration change, MicroShift emits `ConfigReloadDetected`
+before restarting the affected services and `ConfigReloadApplied` after those
+services report ready. These Kubernetes Events refer to the MicroShift Node and
+show the changed field names and affected services, not the configuration
+values.
+
+```bash
+oc get events.events.k8s.io -n kube-system \
+  --field-selector=reportingController=microshift.openshift.io/config-reload
+```
+
+Events are best effort. If no new `ConfigReloadApplied` Event appears, the reload
+is not confirmed; check the MicroShift journal for details. An applied Event
+does not mean workload rollouts have finished.

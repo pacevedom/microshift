@@ -6,11 +6,17 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/openshift/microshift/pkg/config"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
+	clienttesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 )
 
@@ -183,6 +189,77 @@ func TestReloadFromDisk(t *testing.T) {
 	writeConfig(t, dropIn, hostsYAML(replacement))
 	reload()
 	require.Equal(t, []string{replacement, masked}, attempts, "a failed restart must not advance the applied config")
+}
+
+func TestReloadEvents(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		restartErr error
+		eventErr   error
+	}{
+		{name: "services ready"},
+		{name: "service failed", restartErr: errors.New("replacement did not become ready")},
+		{name: "event API unavailable", eventErr: errors.New("event API unavailable")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			boot, err := (config.ConfigFileContents{}).Load()
+			require.NoError(t, err)
+			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "test-node", UID: "node-uid"}}
+			client := fake.NewClientset(node)
+			if tc.eventErr != nil {
+				client.PrependReactor("create", "events", func(clienttesting.Action) (bool, runtime.Object, error) {
+					return true, nil, tc.eventErr
+				})
+			}
+			dir := t.TempDir()
+			events := client.EventsV1().Events(metav1.NamespaceSystem)
+			r := reloader{
+				mainFile:  filepath.Join(dir, "config.yaml"),
+				dropInDir: filepath.Join(dir, "config.d"),
+				applied:   boot,
+				events:    &reloadEventPublisher{client: client, nodeName: node.Name},
+				restart: func(ctx context.Context, _, _ *config.Config, _ ...string) error {
+					list, err := events.List(ctx, metav1.ListOptions{})
+					require.NoError(t, err)
+					if tc.eventErr != nil {
+						require.Empty(t, list.Items)
+					} else {
+						require.Len(t, list.Items, 1)
+						require.Equal(t, "ConfigReloadDetected", list.Items[0].Reason)
+					}
+					return tc.restartErr
+				},
+			}
+			writeConfig(t, r.mainFile, "ingress:\n  status: Removed\n")
+			r.reload(t.Context())
+			list, err := events.List(t.Context(), metav1.ListOptions{})
+			require.NoError(t, err)
+			switch {
+			case tc.restartErr != nil:
+				require.Same(t, boot, r.applied)
+				require.Len(t, list.Items, 1)
+				require.Equal(t, "ConfigReloadDetected", list.Items[0].Reason)
+			case tc.eventErr != nil:
+				require.Equal(t, config.StatusRemoved, r.applied.Ingress.Status)
+				require.Empty(t, list.Items)
+			default:
+				require.Equal(t, config.StatusRemoved, r.applied.Ingress.Status)
+				require.Len(t, list.Items, 2)
+				names := make(map[string]string, len(list.Items))
+				for _, event := range list.Items {
+					require.Equal(t, "Node", event.Regarding.Kind)
+					require.Equal(t, node.UID, event.Regarding.UID)
+					require.Contains(t, event.Note, "ingress.status")
+					require.Contains(t, event.Note, "infrastructure-services-manager")
+					require.NotContains(t, event.Note, "Removed")
+					names[event.Reason] = event.Name
+				}
+				id, ok := strings.CutSuffix(names["ConfigReloadApplied"], ".applied")
+				require.True(t, ok, "expected a ConfigReloadApplied event")
+				require.Equal(t, id+".detected", names["ConfigReloadDetected"])
+			}
+		})
+	}
 }
 
 func TestIngressStatusReloadKeepsServingCredentials(t *testing.T) {

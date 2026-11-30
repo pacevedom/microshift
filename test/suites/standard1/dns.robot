@@ -8,7 +8,6 @@ Resource            ../../resources/dns.resource
 Resource            ../../resources/microshift-config.resource
 Resource            ../../resources/microshift-process.resource
 Resource            ../../resources/hosts.resource
-Library             ../../resources/journalctl.py
 
 Suite Setup         Run Keywords
 ...                     Setup Suite With Namespace
@@ -64,9 +63,9 @@ Disable CoreDNS Hosts And Verify ConfigMap Removed
     [Documentation]    Disable CoreDNS hosts without restarting MicroShift and verify the ConfigMap is removed.
     [Setup]    Setup With Custom Config    ${HOSTSFILE_ENABLED}    /etc/hosts
     ${pid}=    MicroShift Process ID
-    ${cursor}=    Get Journal Cursor
+    ${previous}=    Get Config Reload Events
     Drop In MicroShift Config    ${HOSTSFILE_DISABLED}    20-dns
-    Pattern Should Appear In Log Output    ${cursor}    MicroShift config reload applied
+    Wait Until Keyword Succeeds    90s    1s    DNS Hosts Reload Events Should Be Emitted    ${previous}
     Run Keyword And Expect Error    1 != 0
     ...    Oc Get    configmap    openshift-dns    hosts-file
     ${current_pid}=    MicroShift Process ID
@@ -75,6 +74,32 @@ Disable CoreDNS Hosts And Verify ConfigMap Removed
 
 
 *** Keywords ***
+Get Config Reload Events
+    [Documentation]    List MicroShift configuration reload events by name.
+    ${command}=    Catenate
+    ...    oc get events.events.k8s.io -n kube-system -o yaml
+    ...    --field-selector=reportingController=microshift.openshift.io/config-reload
+    ${output}=    Run With Kubeconfig    ${command}    timeout=5s
+    ${list}=    Yaml Parse    ${output}
+    ${items}=    Set Variable    ${list}[items]
+    ${events}=    Evaluate    {e["metadata"]["name"]: e for e in $items}
+    RETURN    ${events}
+
+DNS Hosts Reload Events Should Be Emitted
+    [Documentation]    Require a new matching detection and apply event for the DNS hosts change.
+    [Arguments]    ${previous}
+    ${events}=    Get Config Reload Events
+    FOR    ${name}    ${event}    IN    &{events}
+        IF    $name in $previous or $event["reason"] != "ConfigReloadApplied" or "dns.hosts.status" not in $event["note"]
+            CONTINUE
+        END
+        ${detected}=    Evaluate    $name.removesuffix(".applied") + ".detected"
+        IF    $detected in $events and $detected not in $previous and $events[$detected]["reason"] == "ConfigReloadDetected"
+            RETURN
+        END
+    END
+    Fail    No matching ConfigReloadDetected and ConfigReloadApplied events for dns.hosts.status
+
 Get Hosts Config Custom
     [Documentation]    Build hosts config with optional syncFrequency
     ...    syncFrequency is configurable in order to speed up the ConfigMap synchronization time

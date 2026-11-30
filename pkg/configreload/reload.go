@@ -9,6 +9,7 @@ import (
 	"slices"
 
 	"github.com/openshift/microshift/pkg/config"
+	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/klog/v2"
 )
 
@@ -26,11 +27,16 @@ func Run(ctx context.Context, applied *config.Config, restart RestartFunc) error
 	if applied == nil || restart == nil {
 		return errors.New("config reload requires the applied configuration and a restart function")
 	}
+	events, err := newReloadEventPublisher(applied)
+	if err != nil {
+		klog.ErrorS(err, "Could not initialize MicroShift config reload events")
+	}
 	r := reloader{
 		mainFile:  config.ConfigFile,
 		dropInDir: config.ConfigDropInDir,
 		applied:   applied,
 		restart:   restart,
+		events:    events,
 	}
 	return r.run(ctx)
 }
@@ -40,6 +46,7 @@ type reloader struct {
 	dropInDir string
 	applied   *config.Config
 	restart   RestartFunc
+	events    *reloadEventPublisher
 
 	observed config.ConfigFileContents
 	checked  bool
@@ -96,10 +103,18 @@ func (r *reloader) reload(ctx context.Context) {
 		return
 	}
 	klog.InfoS("MicroShift config reload starting", "fields", plan.fields, "services", plan.services)
+	var reloadID string
+	if r.events != nil {
+		reloadID = string(uuid.NewUUID())
+		r.events.publish(ctx, reloadID, "Detected", plan)
+	}
 	if err := r.restart(ctx, r.applied, candidate, plan.services...); err != nil {
 		klog.ErrorS(err, "MicroShift config reload failed", "fields", plan.fields, "services", plan.services)
 		return
 	}
 	r.applied = candidate
 	klog.InfoS("MicroShift config reload applied", "fields", plan.fields, "services", plan.services)
+	if r.events != nil {
+		r.events.publish(ctx, reloadID, "Applied", plan)
+	}
 }
