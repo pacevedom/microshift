@@ -674,3 +674,32 @@ Some additional rules:
     some_setting: True
     another_setting: True
   ```
+
+### Live reload
+
+MicroShift watches the main configuration file and YAML drop-ins after startup.
+The following changes can be applied without restarting the MicroShift process:
+
+- `apiServer.auditLog` and `apiServer.tls`. The TLS policy is shared by several
+  components; updating it briefly interrupts the API.
+- `dns.configFile` changes which Corefile is watched. `dns.resources` updates
+  CoreDNS resource requests and limits. `dns.hosts.status` enables or disables
+  hosts-file support; to change `dns.hosts.file` live, keep hosts support enabled
+  before and after the edit.
+- `clusterToCluster.dns` updates cache TTLs for remote clusters in the generated
+  Corefile. It does not modify a custom Corefile.
+- `etcd.memoryLimitMB` recreates the etcd scope under systemd, briefly
+  interrupting access to API storage.
+- `ingress` updates the router configuration, except `ingress.listenAddress`.
+  Setting `ingress.status` to `Removed` deletes the router resources. Wait for
+  the `openshift-ingress` namespace to disappear before setting it to `Managed`.
+- `kubelet` reloads the kubelet configuration.
+- `network.serviceNodePortRange` restarts the API server. The new range must
+  contain the entire active range so existing NodePort allocations remain valid.
+  Shrinking or shifting the range is not supported via live reload.
+- `telemetry` reloads the status, endpoint, and proxy on builds that support
+  telemetry.
+
+If the same edit changes a setting that does not support live reload, none of
+the edits are applied live. The MicroShift journal reports whether reload was
+applied, rejected, or failed.

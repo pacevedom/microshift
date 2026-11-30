@@ -1,0 +1,317 @@
+package configreload
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/openshift/microshift/pkg/config"
+	"github.com/stretchr/testify/require"
+	"k8s.io/utils/ptr"
+)
+
+func TestPlanRestart(t *testing.T) {
+	old := config.Config{DNS: config.DNS{Hosts: config.HostsConfig{
+		Status: config.HostsStatusEnabled,
+		File:   "/etc/hosts",
+	}}}
+	next := old
+	next.DNS.Hosts.File = "/etc/microshift/hosts"
+	plan, err := planRestart(&old, &next)
+	require.NoError(t, err)
+	require.Equal(t, []string{"dns.hosts.file"}, plan.fields)
+	require.Equal(t, []string{"hosts-watcher-manager"}, plan.services)
+
+	t.Run("disabling hosts reconfigures CoreDNS and stops the watcher", func(t *testing.T) {
+		next := old
+		next.DNS.Hosts.Status = config.HostsStatusDisabled
+		plan, err := planRestart(&old, &next)
+		require.NoError(t, err)
+		require.Equal(t, []string{"dns.hosts.status"}, plan.fields)
+		require.Equal(t, []string{"hosts-watcher-manager", "infrastructure-services-manager"}, plan.services)
+	})
+
+	t.Run("hosts must already be enabled", func(t *testing.T) {
+		disabled := old
+		disabled.DNS.Hosts.Status = config.HostsStatusDisabled
+		next := disabled
+		next.DNS.Hosts.File = "/etc/microshift/hosts"
+		plan, err := planRestart(&disabled, &next)
+		require.ErrorContains(t, err, "dns.hosts.file")
+		require.Empty(t, plan.services)
+	})
+
+	t.Run("unrelated startup effects block the entire reload", func(t *testing.T) {
+		next := old
+		next.DNS.Hosts.File = "/etc/microshift/hosts"
+		// This flag changes when the advertise address is explicitly set to
+		// its computed default, even though the address itself hasn't changed.
+		next.ApiServer.SkipInterface = true
+		plan, err := planRestart(&old, &next)
+		require.ErrorContains(t, err, "apiServer.SkipInterface")
+		require.Empty(t, plan.services)
+	})
+}
+
+func TestPlanRestartMappings(t *testing.T) {
+	for _, tc := range []struct {
+		field    string
+		change   func(*config.Config)
+		services []string
+	}{
+		{"apiServer.advertiseAddress", func(c *config.Config) { c.ApiServer.AdvertiseAddress = "192.0.2.1" }, nil},
+		{"apiServer.featureGates.featureSet", func(c *config.Config) { c.ApiServer.FeatureGates.FeatureSet = "CustomNoUpgrade" }, nil},
+		{"apiServer.namedCertificates", func(c *config.Config) {
+			c.ApiServer.NamedCertificates = []config.NamedCertificateEntry{{CertPath: "/tmp/tls.crt"}}
+		}, nil},
+		{"apiServer.subjectAltNames", func(c *config.Config) { c.ApiServer.SubjectAltNames = []string{"api.example.com"} }, nil},
+		{"apiServer.auditLog.maxFiles", func(c *config.Config) { c.ApiServer.AuditLog.MaxFiles = 20 }, []string{"kube-apiserver"}},
+		{"dns.configFile", func(c *config.Config) { c.DNS.ConfigFile = "/etc/microshift/Corefile" },
+			[]string{"dns-configuration-watcher-manager", "infrastructure-services-manager"}},
+		{"ingress.listenAddress", func(c *config.Config) { c.Ingress.ListenAddress = []string{"lo"} }, nil},
+		{"etcd.memoryLimitMB", func(c *config.Config) { c.Etcd.MemoryLimitMB = 256 }, []string{"etcd"}},
+		{"telemetry.endpoint", func(c *config.Config) { c.Telemetry.Endpoint = "https://metrics.example.com" }, []string{"telemetry-manager"}},
+		{"clusterToCluster.dns.cacheTTL", func(c *config.Config) { c.C2CC.DNS.CacheTTL = ptr.To(30) }, []string{"infrastructure-services-manager"}},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			var old, next config.Config
+			tc.change(&next)
+			plan, err := planRestart(&old, &next)
+			if tc.services == nil {
+				require.ErrorContains(t, err, tc.field)
+				require.Empty(t, plan.services)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, []string{tc.field}, plan.fields)
+			require.Equal(t, tc.services, plan.services)
+		})
+	}
+}
+
+func TestPlanNodePortRangeChange(t *testing.T) {
+	old := config.Config{Network: config.Network{ServiceNodePortRange: "30000-32767"}}
+	for _, tc := range []struct {
+		portRange string
+		allowed   bool
+	}{
+		{"29999-32767", true},
+		{"30000-32768", true},
+		{"30001-32768", false},
+		{"29999-32766", false},
+		{"32767-30000", false},
+	} {
+		t.Run(tc.portRange, func(t *testing.T) {
+			next := old
+			next.Network.ServiceNodePortRange = tc.portRange
+			plan, err := planRestart(&old, &next)
+			if !tc.allowed {
+				require.ErrorContains(t, err, "network.serviceNodePortRange")
+				require.Empty(t, plan.services)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, []string{"network.serviceNodePortRange"}, plan.fields)
+			require.Equal(t, []string{"kube-apiserver"}, plan.services)
+		})
+	}
+}
+
+func TestReloadFromDisk(t *testing.T) {
+	dir := t.TempDir()
+	mainFile := filepath.Join(dir, "config.yaml")
+	dropInDir := filepath.Join(dir, "config.d")
+	nestedDir := filepath.Join(dropInDir, "nested")
+	original := filepath.Join(dir, "hosts-original")
+	replacement := filepath.Join(dir, "hosts-replacement")
+	masked := filepath.Join(dir, "hosts-masked")
+	for _, file := range []string{original, replacement, masked} {
+		require.NoError(t, os.WriteFile(file, []byte("127.0.0.1 localhost\n"), 0600))
+	}
+	writeConfig(t, mainFile, hostsYAML(original))
+	files, err := config.ReadConfigFiles(mainFile, dropInDir)
+	require.NoError(t, err)
+	boot, err := files.Load()
+	require.NoError(t, err)
+	boot.MultiNode.Enabled = true
+
+	var attempts []string
+	var restartErr error
+	r := reloader{
+		mainFile:  mainFile,
+		dropInDir: dropInDir,
+		applied:   boot,
+		restart: func(_ context.Context, _, candidate *config.Config, names ...string) error {
+			require.Equal(t, []string{"hosts-watcher-manager"}, names)
+			require.True(t, candidate.MultiNode.Enabled)
+			attempts = append(attempts, candidate.DNS.Hosts.File)
+			return restartErr
+		},
+	}
+	reload := func() { r.reload(t.Context()) }
+
+	require.NoError(t, os.MkdirAll(nestedDir, 0700))
+	dropIn := filepath.Join(nestedDir, "90-hosts.yaml")
+	writeConfig(t, dropIn, hostsYAML(replacement))
+	reload()
+	require.Equal(t, []string{replacement}, attempts)
+
+	writeConfig(t, mainFile, hostsYAML(masked))
+	reload()
+	require.Equal(t, []string{replacement}, attempts, "a masked edit must not restart a service")
+
+	writeConfig(t, dropIn, "dns: [")
+	reload()
+	require.Equal(t, []string{replacement}, attempts, "an invalid candidate must not restart a service")
+
+	writeConfig(t, dropIn, hostsYAML(original)+"debugging:\n  logLevel: Debug\n")
+	reload()
+	require.Equal(t, []string{replacement}, attempts, "a mixed edit must not partially apply")
+
+	// Removing a drop-in exposes the effective value from the main file.
+	restartErr = errors.New("replacement did not become ready")
+	require.NoError(t, os.Remove(dropIn))
+	reload()
+	reload()
+	require.Equal(t, []string{replacement, masked}, attempts, "unchanged input must not retry a failed restart")
+
+	restartErr = nil
+	writeConfig(t, dropIn, hostsYAML(replacement))
+	reload()
+	require.Equal(t, []string{replacement, masked}, attempts, "a failed restart must not advance the applied config")
+}
+
+func TestIngressStatusReloadKeepsServingCredentials(t *testing.T) {
+	dir := t.TempDir()
+	boot, err := (config.ConfigFileContents{}).Load()
+	require.NoError(t, err)
+	boot.Ingress.ServingCertificate = []byte("active certificate")
+	boot.Ingress.ServingKey = []byte("active key")
+	wantPrevious := boot
+	var statuses []config.IngressStatusEnum
+	r := reloader{
+		mainFile:  filepath.Join(dir, "config.yaml"),
+		dropInDir: filepath.Join(dir, "config.d"),
+		applied:   boot,
+		restart: func(_ context.Context, previous, candidate *config.Config, names ...string) error {
+			require.Equal(t, []string{"infrastructure-services-manager"}, names)
+			require.Same(t, wantPrevious, previous)
+			require.Equal(t, boot.Ingress.ServingCertificate, candidate.Ingress.ServingCertificate)
+			require.Equal(t, boot.Ingress.ServingKey, candidate.Ingress.ServingKey)
+			statuses = append(statuses, candidate.Ingress.Status)
+			wantPrevious = candidate
+			return nil
+		},
+	}
+	writeConfig(t, r.mainFile, "ingress:\n  status: Removed\n")
+	r.reload(t.Context())
+	require.NoError(t, os.Remove(r.mainFile))
+	r.reload(t.Context())
+	require.Equal(t, []config.IngressStatusEnum{config.StatusRemoved, config.StatusManaged}, statuses)
+}
+
+func TestWatchReload(t *testing.T) {
+	dir := t.TempDir()
+	mainFile := filepath.Join(dir, "config.yaml")
+	dropInDir := filepath.Join(dir, "config.d")
+	nestedDir := filepath.Join(dropInDir, "nested")
+	dropIn := filepath.Join(nestedDir, "90-hosts.yaml")
+	original := filepath.Join(dir, "hosts-original")
+	mainEdit := filepath.Join(dir, "hosts-main-edit")
+	dropInEdit := filepath.Join(dir, "hosts-drop-in")
+	nestedEdit := filepath.Join(dir, "hosts-nested-edit")
+	for _, file := range []string{original, mainEdit, dropInEdit, nestedEdit} {
+		require.NoError(t, os.WriteFile(file, []byte("127.0.0.1 localhost\n"), 0600))
+	}
+	writeConfig(t, mainFile, hostsYAML(original))
+	files, err := config.ReadConfigFiles(mainFile, dropInDir)
+	require.NoError(t, err)
+	boot, err := files.Load()
+	require.NoError(t, err)
+
+	// The edit predates the watcher, but must be applied after it starts.
+	writeConfig(t, mainFile, hostsYAML(mainEdit))
+	restarts := make(chan string, 1)
+	releaseFirst := make(chan struct{})
+	r := reloader{
+		mainFile:  mainFile,
+		dropInDir: dropInDir,
+		applied:   boot,
+		restart: func(ctx context.Context, _, candidate *config.Config, _ ...string) error {
+			path := candidate.DNS.Hosts.File
+			select {
+			case restarts <- path:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			if path == mainEdit {
+				select {
+				case <-releaseFirst:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			return nil
+		},
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	stopped := make(chan error, 1)
+	go func() { stopped <- r.run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-stopped:
+			require.NoError(t, err)
+		case <-time.After(3 * time.Second):
+			t.Error("config watcher did not stop")
+		}
+	})
+	waitForRestart := func(want string) {
+		t.Helper()
+		select {
+		case got := <-restarts:
+			require.Equal(t, want, got)
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for config reload with hosts file %q", want)
+		}
+	}
+	waitForRestart(mainEdit)
+
+	// A new recursive drop-in directory can arrive during a restart.
+	require.NoError(t, os.MkdirAll(nestedDir, 0700))
+	writeConfig(t, dropIn, hostsYAML(dropInEdit))
+	close(releaseFirst)
+	waitForRestart(dropInEdit)
+
+	// In-place writes inside the newly watched directory must also fire.
+	require.NoError(t, os.WriteFile(dropIn, []byte(hostsYAML(nestedEdit)), 0600))
+	waitForRestart(nestedEdit)
+
+	// Moving the tree out and back requires rebuilding watches for its paths.
+	moved := filepath.Join(dir, "moved")
+	require.NoError(t, os.Rename(dropInDir, moved))
+	waitForRestart(mainEdit)
+
+	// The main file is still watched after replacing its inode.
+	writeConfig(t, mainFile, hostsYAML(original))
+	waitForRestart(original)
+
+	require.NoError(t, os.Rename(moved, dropInDir))
+	waitForRestart(nestedEdit)
+	writeConfig(t, dropIn, hostsYAML(dropInEdit))
+	waitForRestart(dropInEdit)
+}
+
+func writeConfig(t *testing.T, path, yaml string) {
+	t.Helper()
+	require.NoError(t, os.WriteFile(path+".tmp", []byte(yaml), 0600))
+	require.NoError(t, os.Rename(path+".tmp", path))
+}
+
+func hostsYAML(path string) string {
+	return fmt.Sprintf("dns:\n  hosts:\n    status: Enabled\n    file: %q\n", path)
+}

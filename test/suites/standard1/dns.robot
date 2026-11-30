@@ -8,6 +8,7 @@ Resource            ../../resources/dns.resource
 Resource            ../../resources/microshift-config.resource
 Resource            ../../resources/microshift-process.resource
 Resource            ../../resources/hosts.resource
+Library             ../../resources/journalctl.py
 
 Suite Setup         Run Keywords
 ...                     Setup Suite With Namespace
@@ -60,11 +61,16 @@ Dynamic Hosts File Update Without Restart
     ...    AND    Teardown Hosts File    ${HOSTNAME}
 
 Disable CoreDNS Hosts And Verify ConfigMap Removed
-    [Documentation]    Enable CoreDNS hosts, then disable it and verify hosts-file configmap is removed
+    [Documentation]    Disable CoreDNS hosts without restarting MicroShift and verify the ConfigMap is removed.
     [Setup]    Setup With Custom Config    ${HOSTSFILE_ENABLED}    /etc/hosts
-    Disable CoreDNS Hosts
+    ${pid}=    MicroShift Process ID
+    ${cursor}=    Get Journal Cursor
+    Drop In MicroShift Config    ${HOSTSFILE_DISABLED}    20-dns
+    Pattern Should Appear In Log Output    ${cursor}    MicroShift config reload applied
     Run Keyword And Expect Error    1 != 0
     ...    Oc Get    configmap    openshift-dns    hosts-file
+    ${current_pid}=    MicroShift Process ID
+    Should Be Equal    ${current_pid}    ${pid}
     [Teardown]    Teardown Hosts File    ${HOSTNAME}
 
 
@@ -125,8 +131,3 @@ Check CoreDNS Hosts Feature
     EXCEPT
         Skip    CoreDNS hosts feature not available in this MicroShift version
     END
-
-Disable CoreDNS Hosts
-    [Documentation]    Disable CoreDNS hosts feature
-    Drop In MicroShift Config    ${HOSTSFILE_DISABLED}    20-dns
-    Restart MicroShift

@@ -50,15 +50,22 @@ Custom Listening IPs And Ports
     ...    AND    Cleanup Test Workloads
 
 Enable Disable Router
-    [Documentation]    Verify setting ingress status to Removed deletes the openshift-ingress namespace,
-    ...    and setting it back to Managed restores the router LB with correct IPs and ports.
+    [Documentation]    Verify live ingress configuration removes the router namespace,
+    ...    then restores the router LB with the same MicroShift process.
     ...    OCP-73209
 
+    Wait For Router Ready
+    ${pid_before}=    MicroShift Process ID
+    Should Not Be Empty    ${pid_before}
     Drop In MicroShift Config    ${CONFIG_ROUTER_REMOVED}    10-router
-    Restart MicroShift
     Oc Wait    namespace/openshift-ingress    --for=delete --timeout=300s
 
-    Setup Router Config And Restart    ${CONFIG_ROUTER_MANAGED}
+    ${pid_removed}=    MicroShift Process ID
+    Should Be Equal    ${pid_removed}    ${pid_before}
+    Drop In MicroShift Config    ${CONFIG_ROUTER_MANAGED}    10-router
+    Wait For Router Ready
+    ${pid_managed}=    MicroShift Process ID
+    Should Be Equal    ${pid_managed}    ${pid_before}
 
     ${svc_type}=    Oc Get JsonPath    service    ${ROUTER_NS}    router-default    .spec.type
     Should Be Equal As Strings    ${svc_type}    LoadBalancer

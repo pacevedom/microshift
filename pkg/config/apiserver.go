@@ -26,9 +26,9 @@ type ApiServer struct {
 	// AdvertiseAddress in the loopback interface. Automatically computed.
 	SkipInterface bool `json:"-"`
 
-	AuditLog AuditLog `json:"auditLog"`
+	AuditLog AuditLog `json:"auditLog" restart:"kube-apiserver"`
 
-	TLS TLSConfig `json:"tls"`
+	TLS TLSConfig `json:"tls" restart:"etcd,kube-apiserver,kubelet,kube-controller-manager,kube-scheduler,route-controller-manager,infrastructure-services-manager"`
 
 	FeatureGates FeatureGates `json:"featureGates"`
 

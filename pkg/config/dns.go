@@ -50,22 +50,22 @@ type DNS struct {
 	// Mutually exclusive with dns.hosts: setting both causes a startup error.
 	// +optional
 	// +kubebuilder:example="/etc/microshift/dns/Corefile"
-	ConfigFile string `json:"configFile,omitempty"`
+	ConfigFile string `json:"configFile,omitempty" restart:"infrastructure-services-manager,dns-configuration-watcher-manager"`
 
 	// Hosts contains configuration for the hosts file.
 	Hosts HostsConfig `json:"hosts,omitempty"`
 
 	// Resources configures the CPU and memory resources for the dns container.
-	Resources DNSResources `json:"resources,omitempty"`
+	Resources DNSResources `json:"resources,omitempty" restart:"infrastructure-services-manager"`
 }
 
 // HostsConfig contains configuration for the hosts file .
 type HostsConfig struct {
-	// File is the path to the hosts file to monitor.
+	// File is the path to the hosts file to monitor when hosts support is enabled.
 	// If not specified, defaults to "/etc/hosts".
 	// +kubebuilder:default="/etc/hosts"
 	// +kubebuilder:example="/etc/hosts"
-	File string `json:"file,omitempty"`
+	File string `json:"file,omitempty" restart:"hosts-watcher-manager"`
 
 	// Status controls whether the hosts file is enabled or disabled.
 	// Allowed values are "Enabled" and "Disabled".
@@ -73,7 +73,7 @@ type HostsConfig struct {
 	// +kubebuilder:default="Disabled"
 	// +kubebuilder:example="Enabled"
 	// +kubebuilder:validation:Enum=Enabled;Disabled
-	Status HostsStatusEnum `json:"status,omitempty"`
+	Status HostsStatusEnum `json:"status,omitempty" restart:"infrastructure-services-manager,hosts-watcher-manager"`
 }
 
 func dnsDefaults() DNS {

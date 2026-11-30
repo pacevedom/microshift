@@ -127,7 +127,7 @@ dns:
     configFile: ""
     # Hosts contains configuration for the hosts file.
     hosts:
-        # File is the path to the hosts file to monitor.
+        # File is the path to the hosts file to monitor when hosts support is enabled.
         # If not specified, defaults to "/etc/hosts".
         # example:
         #   /etc/hosts
@@ -731,6 +731,7 @@ network:
     # automatically allocated from this range.
     # This parameter can be updated after the cluster is
     # installed.
+    # Live reload can only widen the active range.
     serviceNodePortRange: 30000-32767
 node:
     # If non-empty, will use this string to identify the node instead of the hostname

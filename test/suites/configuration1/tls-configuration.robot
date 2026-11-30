@@ -91,6 +91,29 @@ Custom TLS 1_3 configuration
     ...    Remove TLS Drop In Config
     ...    Restart MicroShift
 
+TLS Policy Changes In The Same MicroShift Process
+    [Documentation]    Apply TLS 1.3 and restore TLS 1.2 without restarting the MicroShift process.
+    [Setup]    Setup TLS Configuration    ${TLS_12_CUSTOM_CIPHER}
+    ${pid}=    MicroShift Process ID
+    ${cursor}=    Get Journal Cursor
+    Drop In MicroShift Config    ${TLS_13_MIN_VERSION}    10-tls
+    Pattern Should Appear In Log Output    ${cursor}    MicroShift config reload applied
+    Check TLS Endpoints    1    TLSv1.2    ECDHE-RSA-AES128-GCM-SHA256
+    Check TLS Endpoints    0    TLSv1.3    TLS_AES_128_GCM_SHA256
+    MicroShift Is Ready
+    ${current_pid}=    MicroShift Process ID
+    Should Be Equal    ${current_pid}    ${pid}
+
+    ${cursor}=    Get Journal Cursor
+    Drop In MicroShift Config    ${TLS_12_CUSTOM_CIPHER}    10-tls
+    Pattern Should Appear In Log Output    ${cursor}    MicroShift config reload applied
+    Check TLS Endpoints    0    TLSv1.2    ECDHE-RSA-AES128-GCM-SHA256
+    MicroShift Is Ready
+    ${current_pid}=    MicroShift Process ID
+    Should Be Equal    ${current_pid}    ${pid}
+
+    [Teardown]    Restore Valid TLS Configuration
+
 TLS Config: Unsupported Cipher Suite
     [Documentation]    Test behavior when TLS version is set to an unsupported cipher suite
     [Setup]    Setup Invalid TLS Configuration    ${TLS_INVALID_CIPHER}

@@ -52,10 +52,10 @@ type Config struct {
 	ApiServer ApiServer     `json:"apiServer"`
 	Etcd      EtcdConfig    `json:"etcd"`
 	Debugging Debugging     `json:"debugging"`
-	Manifests Manifests     `json:"manifests"`
-	Ingress   IngressConfig `json:"ingress"`
+	Manifests Manifests     `json:"manifests" restart:""`
+	Ingress   IngressConfig `json:"ingress" restart:"infrastructure-services-manager"`
 	Storage   Storage       `json:"storage"`
-	Telemetry Telemetry     `json:"telemetry"`
+	Telemetry Telemetry     `json:"telemetry" restart:"telemetry-manager"`
 	// Settings specified in this section are transferred as-is into the Kubelet config,
 	// except imageCredentialProviderConfigPath and imageCredentialProviderBinDir, which
 	// enable the kubelet image credential provider and are applied as kubelet startup
@@ -64,7 +64,7 @@ type Config struct {
 	// configuration files kubelet reads, and the declared provider binaries. The
 	// provider configuration is also validated the way kubelet validates it.
 	// +kubebuilder:validation:Schemaless
-	Kubelet map[string]any `json:"kubelet"`
+	Kubelet map[string]any `json:"kubelet" restart:"kubelet"`
 
 	GenericDevicePlugin GenericDevicePlugin `json:"genericDevicePlugin"`
 

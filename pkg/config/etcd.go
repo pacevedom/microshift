@@ -14,7 +14,7 @@ const (
 type EtcdConfig struct {
 	// Set a memory limit on the etcd process; etcd will begin paging
 	// memory when it gets to this value. 0 means no limit.
-	MemoryLimitMB uint64 `json:"memoryLimitMB"`
+	MemoryLimitMB uint64 `json:"memoryLimitMB" restart:"etcd"`
 
 	// The limit on the size of the etcd database; etcd will start
 	// failing writes if its size on disk reaches this value

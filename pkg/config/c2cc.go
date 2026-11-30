@@ -47,7 +47,7 @@ type C2CCRouting struct {
 
 type C2CC struct {
 	// DNS cache settings for CoreDNS server blocks generated for remote clusters.
-	DNS C2CCDNS `json:"dns"`
+	DNS C2CCDNS `json:"dns" restart:"infrastructure-services-manager"`
 	// Linux policy routing table settings for C2CC routes.
 	Routing C2CCRouting `json:"routing"`
 	// List of remote clusters to establish connectivity with.

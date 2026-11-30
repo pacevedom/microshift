@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/openshift/microshift/pkg/config"
+	netutils "k8s.io/apimachinery/pkg/util/net"
 )
 
 type restartPlan struct {
@@ -16,8 +17,19 @@ type restartPlan struct {
 
 func planRestart(applied, candidate *config.Config) (restartPlan, error) {
 	return planChanges(reflect.ValueOf(applied).Elem(), reflect.ValueOf(candidate).Elem(), func(path string) bool {
-		return path != "dns.hosts.file" ||
-			(applied.DNS.Hosts.Status == config.HostsStatusEnabled && candidate.DNS.Hosts.Status == config.HostsStatusEnabled)
+		switch path {
+		case "dns.hosts.file":
+			return applied.DNS.Hosts.Status == config.HostsStatusEnabled && candidate.DNS.Hosts.Status == config.HostsStatusEnabled
+		case "network.serviceNodePortRange":
+			// A Service can still allocate a port before the API server stops.
+			// A superset preserves every possible allocation without that race.
+			before, beforeErr := netutils.ParsePortRange(applied.Network.ServiceNodePortRange)
+			after, afterErr := netutils.ParsePortRange(candidate.Network.ServiceNodePortRange)
+			return beforeErr == nil && afterErr == nil && before.Size > 0 &&
+				after.Contains(before.Base) && after.Contains(before.Base+before.Size-1)
+		default:
+			return true
+		}
 	})
 }
 
