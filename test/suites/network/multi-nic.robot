@@ -25,14 +25,16 @@ ${NMCLI_CMD}            nmcli -f name,type connection | awk '$NF == "ethernet" {
 ${OSSL_CMD}             openssl x509 -text -noout -in
 ${CERT_FILE}            /var/lib/microshift/certs/kube-apiserver-external-signer/kube-external-serving/server.crt
 ${GREP_SUBJ_IPS}        grep -A1 'Subject Alternative Name:' | tail -1
+${NIC_SAN_DROP_IN}     99-test-multi-nic-sans
+${NIC_SAN_APPLIED}     ${False}
+${NIC_SAN_WRITTEN}     ${False}
 
 
 *** Test Cases ***
 Verify MicroShift Runs On Both NICs
     [Documentation]    Verify MicroShift can run in the default configuration
 
-    Configure Subject Alternative Name    ${USHIFT_HOST_IP1}    ${USHIFT_HOST_IP2}
-    Restart MicroShift
+    Configure Subject Alternative Name    ${USHIFT_HOST_IP1}    ${USHIFT_HOST_IP2}    live=${True}
     Wait For MicroShift Healthcheck Success
 
     Verify Hello MicroShift LB
@@ -40,21 +42,23 @@ Verify MicroShift Runs On Both NICs
     Verify Hello MicroShift NodePort    ${USHIFT_HOST_IP2}
     IP Should Be Present In External Certificate    ${USHIFT_HOST_IP1}
     IP Should Be Present In External Certificate    ${USHIFT_HOST_IP2}
+    [Teardown]    Restore SANs After Live Edit
 
 Verify MicroShift Runs Only On Primary NIC
     [Documentation]    Verify MicroShift can run only on the primary NIC. The
     ...    node IP will be taken from this NIC by default. When disabling the
     ...    secondary NIC nothing will happen in MicroShift, as the IP did not
-    ...    change. A restart is forced so that MicroShift picks up the new
-    ...    configuration (without the secondary IP) and regenerates the
-    ...    certificates, which will be lacking the IP from secondary NIC.
+    ...    change. The external serving certificate is updated by a live SAN reload.
 
-    Configure Subject Alternative Name    ${USHIFT_HOST_IP1}
-
+    ${pid}=    MicroShift Process ID
+    Should Not Be Empty    ${pid}
     Login Switch To IP    ${USHIFT_HOST_IP1}
+    Setup Kubeconfig
     Disable Interface    ${NIC2_NAME}
 
-    Restart MicroShift
+    Configure Subject Alternative Name    ${USHIFT_HOST_IP1}    live=${True}
+    ${current_pid}=    MicroShift Process ID
+    Should Be Equal    ${current_pid}    ${pid}
     Wait For MicroShift Healthcheck Success
 
     Verify MicroShift On Single NIC    ${USHIFT_HOST_IP1}    ${USHIFT_HOST_IP2}
@@ -174,7 +178,7 @@ Verify MicroShift On Single NIC
 Configure Subject Alternative Name
     [Documentation]    Replace subjectAltNames entries in the configuration
     ...    to include the IPs provided
-    [Arguments]    @{ips}
+    [Arguments]    @{ips}    ${live}=${False}
 
     ${ips_len}=    Get Length    ${ips}
     Should Be True    '${ips_len}'>'0'
@@ -190,7 +194,23 @@ Configure Subject Alternative Name
         ...    \ \ - ${ip}
     END
 
-    Drop In MicroShift Config    ${subject_alt_names}    10-subjectAltNames
+    IF    not $live
+        Drop In MicroShift Config    ${subject_alt_names}    ${NIC_SAN_DROP_IN}
+        RETURN
+    END
+    ${config}=    Show Config    effective
+    IF    ($config["apiServer"]["subjectAltNames"] or []) == $ips    RETURN
+    VAR    ${NIC_SAN_WRITTEN}=    ${True}    scope=TEST
+    Drop In MicroShift Config Hot Reload    ${subject_alt_names}    ${NIC_SAN_DROP_IN}    apiServer.subjectAltNames
+    VAR    ${NIC_SAN_APPLIED}=    ${True}    scope=TEST
+
+Restore SANs After Live Edit
+    [Documentation]    Remove the SAN override before a subsequent network test.
+    IF    $NIC_SAN_APPLIED
+        Remove MicroShift Config Drop In Live    ${NIC_SAN_DROP_IN}    apiServer.subjectAltNames
+    ELSE IF    $NIC_SAN_WRITTEN
+        Remove Drop In MicroShift Config    ${NIC_SAN_DROP_IN}
+    END
 
 Check IP Certificate
     [Documentation]    Checks whether the ${ip} is present in the subject
@@ -219,7 +239,7 @@ IP Should Not Be Present In External Certificate
 Restore Network Configuration By Rebooting Host
     [Documentation]    Restores network interface initial configuration
     ...    by rebooting the host.
-    Remove Drop In MicroShift Config    10-subjectAltNames
+    Remove Drop In MicroShift Config    ${NIC_SAN_DROP_IN}
     Reboot MicroShift Host
     Login Switch To IP    ${USHIFT_HOST_IP1}
     Wait Until Greenboot Health Check Exited

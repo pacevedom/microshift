@@ -6,7 +6,6 @@ Resource            ../../resources/microshift-host.resource
 Resource            ../../resources/microshift-config.resource
 Resource            ../../resources/microshift-process.resource
 Resource            ../../resources/observability.resource
-Resource            ../../resources/ostree-health.resource
 Library             ../../resources/journalctl.py
 Library             ../../resources/prometheus.py
 Library             ../../resources/ProxyLibrary.py
@@ -14,7 +13,7 @@ Library             ../../resources/ProxyLibrary.py
 Suite Setup         Setup
 Suite Teardown      Teardown
 
-Test Tags           restart    slow
+Test Tags           slow
 
 
 *** Variables ***
@@ -40,6 +39,9 @@ ${ENABLE_TELEMETRY_TO_PROMETHUS}        SEPARATOR=\n
 ...                                     telemetry:
 ...                                     \ \ status: Enabled
 ...                                     \ \ endpoint: http://${PROMETHEUS_HOST}:${PROMETHEUS_PORT}/api/v1/write
+${TELEMETRY_MUTED}                      telemetry: {status: Disabled, endpoint: "https://test-disabled.invalid"}
+${TELEMETRY_DROP_IN}                    ${EMPTY}
+${TELEMETRY_ACTIVE}                     ${None}
 ${JOURNAL_CURSOR}                       ${EMPTY}
 ${PULL_SECRET}                          /etc/crio/openshift-pull-secret
 ${PULL_SECRET_METRICS}                  /etc/crio/openshift-pull-secret-with-telemetry
@@ -108,14 +110,11 @@ Setup
     Check Required Telemetry Variables
     Login MicroShift Host
     Setup Kubeconfig
+    ${config}=    Show Config    effective
+    VAR    ${TELEMETRY_BASELINE}=    ${config}[telemetry]    scope=SUITE
 
 Teardown
-    [Documentation]    Restart MicroShift to restore clean state after the last test
-    ...    (per-test teardowns skip the restart), then clean up.
-    Remove Drop In MicroShift Config    10-telemetry
-    Restore Pull Secrets
-    Restart MicroShift
-    Wait For MicroShift Healthcheck Success
+    [Documentation]    Clean up the test connection.
     Remove Kubeconfig
     Logout MicroShift Host
 
@@ -132,21 +131,48 @@ Check Required Telemetry Variables
     Should Not Be Empty    ${string_value}    PROXY_PORT variable is required
 
 Setup Telemetry Configuration
-    [Documentation]    Enables the telemetry feature in MicroShift configuration file
-    ...    and restarts microshift.service
+    [Documentation]    Stop the previous telemetry run before changing its input, then start a new run live.
     [Arguments]    ${config}    ${new_pull_secret}
+    ${suffix}=    Generate Random String    8    [LOWER][NUMBERS]
+    VAR    ${TELEMETRY_DROP_IN}=    99-telemetry-test-${suffix}    scope=TEST
+    VAR    ${TELEMETRY_ACTIVE}=    ${TELEMETRY_BASELINE}    scope=TEST
+    # The default telemetry settings may already match the target. Moving through
+    # a disabled policy forces a new collection rather than waiting for the hourly tick.
+    Apply Telemetry Policy    ${TELEMETRY_MUTED}
     Configure Pull Secrets    ${new_pull_secret}
-    Drop In MicroShift Config    ${config}    10-telemetry
-    Stop MicroShift
     ${cursor}=    Get Journal Cursor
     VAR    ${CURSOR}=    ${cursor}    scope=TEST
-    Restart MicroShift
+    Apply Telemetry Policy    ${config}
+
+Apply Telemetry Policy
+    [Documentation]    Compare the target against the active policy and wait only for real changes.
+    [Arguments]    ${config}
+    ${overrides}=    Yaml Parse    ${config}
+    ${target}=    Evaluate    $TELEMETRY_BASELINE | $overrides["telemetry"]
+    ${fields}=    Telemetry Changed Fields    ${TELEMETRY_ACTIVE}    ${target}
+    IF    not $fields    RETURN
+    Drop In MicroShift Config Hot Reload    ${config}    ${TELEMETRY_DROP_IN}    @{fields}
+    VAR    ${TELEMETRY_ACTIVE}=    ${target}    scope=TEST
+
+Telemetry Changed Fields
+    [Documentation]    Return the options that change between two telemetry policies.
+    [Arguments]    ${before}    ${after}
+    ${fields}=    Evaluate    ["telemetry." + key for key in $after if $before.get(key) != $after[key]]
+    RETURN    ${fields}
 
 Remove Telemetry Configuration
-    [Documentation]    Removes the telemetry feature from MicroShift configuration file
-    ...    without restarting. The next test's setup will restart MicroShift.
-    Remove Drop In MicroShift Config    10-telemetry
-    Restore Pull Secrets
+    [Documentation]    Restore the pull secret before reloading the pre-test telemetry settings.
+    IF    not $TELEMETRY_DROP_IN    RETURN
+    TRY
+        Restore Pull Secrets
+    FINALLY
+        ${fields}=    Telemetry Changed Fields    ${TELEMETRY_ACTIVE}    ${TELEMETRY_BASELINE}
+        IF    $fields
+            Remove MicroShift Config Drop In Live    ${TELEMETRY_DROP_IN}    @{fields}
+        ELSE
+            Remove Drop In MicroShift Config    ${TELEMETRY_DROP_IN}
+        END
+    END
 
 Configure Pull Secrets
     [Documentation]    Sets up the pull secrets for the MicroShift cluster.

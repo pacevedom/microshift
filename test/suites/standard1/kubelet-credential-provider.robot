@@ -10,12 +10,13 @@ Library             ../../resources/journalctl.py
 Suite Setup         Setup
 Suite Teardown      Teardown
 
-Test Tags           restart    slow
+Test Tags           slow
 
 
 *** Variables ***
 ${CURSOR}                       ${EMPTY}
 ${CP_DROPIN}                    10-credential-provider
+${CP_RELOAD_DROPIN}             99-credential-provider-reload
 ${CP_CONFIGURED_LOG}            Kubelet image credential provider configured
 ${CP_BIN_DIR}                   /usr/libexec/microshift/credential-providers
 ${CP_MOCK_PROVIDER}             ${CP_BIN_DIR}/mock-credential-provider
@@ -79,29 +80,45 @@ ${CP_MOCK_SCRIPT}               SEPARATOR=\n
 
 
 *** Test Cases ***
-Keys Absent Leaves Kubelet Unchanged
-    [Documentation]    Without the keys, MicroShift starts and no credential provider is configured
-    [Setup]    Run Keywords    Remove Credential Provider Config    AND    Restart MicroShift With Cursor
-    Pattern Should Not Appear In Log Output    ${CURSOR}    ${CP_CONFIGURED_LOG}
+Missing Bin Directory Fails Live Reload
+    [Documentation]    A configured path that fails kubelet preparation emits a failed reload event without stopping MicroShift.
+    ${event}    ${events}=    Drop In MicroShift Config Hot Reload
+    ...    ${CP_MISSING_BIN_DIR}    ${CP_RELOAD_DROPIN}    kubelet    outcome=Failed    timeout=30s
+    Kubelet Reload Should Fail Before Stopping    ${event}    ${events}
+    MicroShift Is Ready
+    [Teardown]    Remove Drop In MicroShift Config    ${CP_RELOAD_DROPIN}
+
+Removing Credential Provider Keys Disables The Provider Live
+    [Documentation]    Remove both keys and verify the new kubelet run does not configure a credential provider.
+    [Setup]    Apply Credential Provider Config    ${CP_VALID}
+    ${cursor}=    Get Journal Cursor
+    Remove MicroShift Config Drop In Live    ${CP_DROPIN}
+    Pattern Should Not Appear In Log Output    ${cursor}    ${CP_CONFIGURED_LOG}
+    [Teardown]    Remove MicroShift Config Drop In Live    ${CP_DROPIN}
 
 Valid Configuration Applies Kubelet Flags
-    [Documentation]    With both keys set, MicroShift starts, logs the configured paths, reports them in
+    [Documentation]    With both keys set, kubelet reloads in place, logs the configured paths, reports them in
     ...    show-config, and keeps them out of the generated KubeletConfiguration
     [Setup]    Apply Credential Provider Config    ${CP_VALID}
     Pattern Should Appear In Log Output    ${CURSOR}    ${CP_CONFIGURED_LOG}
     ${config}=    Show Config    effective
     Should Be Equal As Strings    ${config.kubelet.imageCredentialProviderConfigPath}    ${CP_CONFIG_FILE}
     Should Be Equal As Strings    ${config.kubelet.imageCredentialProviderBinDir}    ${CP_BIN_DIR}
-    [Teardown]    Remove Credential Provider Config
+    ${rendered}=    Command Should Work    cat /var/lib/microshift/resources/kubelet/config/config.yaml
+    Should Not Contain    ${rendered}    imageCredentialProviderConfigPath
+    Should Not Contain    ${rendered}    imageCredentialProviderBinDir
+    [Teardown]    Remove MicroShift Config Drop In Live    ${CP_DROPIN}
 
 Missing Bin Directory Prevents Start
     [Documentation]    MicroShift fails to start when the bin directory does not exist
+    [Tags]    restart
     [Setup]    Apply Invalid Credential Provider Config    ${CP_MISSING_BIN_DIR}
     Pattern Should Appear In Log Output    ${CURSOR}    imageCredentialProviderBinDir.*file or directory does not exist
     [Teardown]    Run Keywords    Remove Credential Provider Config    AND    Restart MicroShift
 
 Only One Key Prevents Start
     [Documentation]    MicroShift fails to start when only one of the two keys is set
+    [Tags]    restart
     [Setup]    Apply Invalid Credential Provider Config    ${CP_ONLY_CONFIG_PATH}
     Pattern Should Appear In Log Output
     ...    ${CURSOR}
@@ -110,17 +127,19 @@ Only One Key Prevents Start
 
 World Writable Bin Directory Prevents Start
     [Documentation]    MicroShift refuses to start when the bin directory is writable by others
+    [Tags]    restart
     [Setup]    Run Keywords    Command Should Work    chmod o+w ${CP_BIN_DIR}
     ...    AND    Apply Invalid Credential Provider Config    ${CP_VALID}
     Pattern Should Appear In Log Output
     ...    ${CURSOR}
     ...    imageCredentialProviderBinDir.*must be owned by root and not writable by group or others
-    [Teardown]    Run Keywords    Command Should Work    chmod o-w ${CP_BIN_DIR}
-    ...    AND    Remove Credential Provider Config
+    [Teardown]    Run Keywords    Remove Credential Provider Config
+    ...    AND    Command Should Work    chmod o-w ${CP_BIN_DIR}
     ...    AND    Restart MicroShift
 
 Missing Provider Binary Prevents Start
     [Documentation]    A missing provider binary fails preparation before any managed service starts.
+    [Tags]    restart
     [Setup]    Run Keywords    Upload String To File    ${CP_BAD_PROVIDER_CONFIG}    ${CP_CONFIG_FILE}
     ...    AND    Apply Invalid Credential Provider Config    ${CP_VALID}
     Pattern Should Appear In Log Output
@@ -128,30 +147,32 @@ Missing Provider Binary Prevents Start
     ...    imageCredentialProviderBinDir.*provider .+no-such-provider.+ .*has no executable at .*/no-such-provider
     Pattern Should Not Appear In Log Output    ${CURSOR}    ${CP_CONFIGURED_LOG}
     Pattern Should Not Appear In Log Output    ${CURSOR}    SERVICE STARTING.*service="kube-apiserver"
-    [Teardown]    Run Keywords    Upload String To File    ${CP_PROVIDER_CONFIG}    ${CP_CONFIG_FILE}
-    ...    AND    Remove Credential Provider Config
+    [Teardown]    Run Keywords    Remove Credential Provider Config
+    ...    AND    Upload String To File    ${CP_PROVIDER_CONFIG}    ${CP_CONFIG_FILE}
     ...    AND    Restart MicroShift
 
 Semantically Invalid Provider Config Prevents Start
     [Documentation]    MicroShift fails to start when a provider declares no matchImages
+    [Tags]    restart
     [Setup]    Run Keywords    Upload String To File    ${CP_NO_MATCH_IMAGES_CONFIG}    ${CP_CONFIG_FILE}
     ...    AND    Apply Invalid Credential Provider Config    ${CP_VALID}
     Pattern Should Appear In Log Output
     ...    ${CURSOR}
     ...    error validating kubelet\\.imageCredentialProviderConfigPath.*providers\\[0\\]\\.matchImages: Required value
-    [Teardown]    Run Keywords    Upload String To File    ${CP_PROVIDER_CONFIG}    ${CP_CONFIG_FILE}
-    ...    AND    Remove Credential Provider Config
+    [Teardown]    Run Keywords    Remove Credential Provider Config
+    ...    AND    Upload String To File    ${CP_PROVIDER_CONFIG}    ${CP_CONFIG_FILE}
     ...    AND    Restart MicroShift
 
 Empty Configuration Directory Prevents Start
     [Documentation]    MicroShift fails to start when the configuration directory holds no config files
+    [Tags]    restart
     [Setup]    Run Keywords    Command Should Work    install -d -o root -g root -m 0755 ${CP_CONFIG_DIR}
     ...    AND    Apply Invalid Credential Provider Config    ${CP_EMPTY_DIR_CONFIG}
     Pattern Should Appear In Log Output
     ...    ${CURSOR}
     ...    imageCredentialProviderConfigPath.*directory contains no .json, .yaml, or .yml configuration files
-    [Teardown]    Run Keywords    Command Should Work    rm -rf ${CP_CONFIG_DIR}
-    ...    AND    Remove Credential Provider Config
+    [Teardown]    Run Keywords    Remove Credential Provider Config
+    ...    AND    Command Should Work    rm -rf ${CP_CONFIG_DIR}
     ...    AND    Restart MicroShift
 
 
@@ -168,37 +189,40 @@ Setup
     Upload String To File    ${CP_PROVIDER_CONFIG}    ${CP_CONFIG_FILE}
 
 Teardown
-    [Documentation]    Remove the drop-in and fixtures, restart MicroShift to restore clean state
+    [Documentation]    Remove remaining credential provider test files.
     Remove Credential Provider Config
+    Remove Drop In MicroShift Config    ${CP_RELOAD_DROPIN}
     # Defensive: a failed test may leave the config dir behind; remove it too.
     Command Should Work    rm -rf ${CP_BIN_DIR} ${CP_CONFIG_FILE} ${CP_CONFIG_DIR}
-    Restart MicroShift
     Remove Kubeconfig
     Logout MicroShift Host
 
-Restart MicroShift With Cursor
-    [Documentation]    Record the journal cursor, then restart MicroShift
+Apply Credential Provider Config
+    [Documentation]    Apply the credential provider configuration live and record the journal cursor.
+    [Arguments]    ${config}
     ${cursor}=    Get Journal Cursor
     VAR    ${CURSOR}=    ${cursor}    scope=TEST
-    Restart MicroShift
-
-Apply Credential Provider Config
-    [Documentation]    Apply a drop-in config and restart MicroShift, recording the journal cursor
-    [Arguments]    ${config}
-    Drop In MicroShift Config    ${config}    ${CP_DROPIN}
-    Restart MicroShift With Cursor
+    Drop In MicroShift Config Hot Reload    ${config}    ${CP_DROPIN}    kubelet
 
 Apply Invalid Credential Provider Config
     [Documentation]    Apply a drop-in config that should prevent MicroShift from starting.
-    ...    Assumes MicroShift is already running clean: the suite starts healthy and every
-    ...    test's teardown restarts to a clean state, so no extra clean restart is needed here.
+    ...    Stop MicroShift before writing the drop-in so the live reloader cannot process it.
     [Arguments]    ${config}
+    Stop MicroShift
     Drop In MicroShift Config    ${config}    ${CP_DROPIN}
     ${cursor}=    Get Journal Cursor
     VAR    ${CURSOR}=    ${cursor}    scope=TEST
-    Run Keyword And Expect Error    0 != 1    Restart MicroShift
+    Run Keyword And Expect Error    0 != 1    Start MicroShift
+
+Kubelet Reload Should Fail Before Stopping
+    [Documentation]    Check that the failed attempt was detected but never applied, and kubelet was not stopped.
+    [Arguments]    ${event}    ${events}
+    Should Contain    ${event}[note]    stage: prepare; failed service: kubelet; recovery: unchanged
+    ${attempt}=    Evaluate    $event["metadata"]["name"].removesuffix(".failed")
+    VAR    ${detected}=    ${attempt}.detected
+    Should Be Equal    ${events}[${detected}][reason]    ConfigReloadDetected
+    Should Be True    $attempt + ".applied" not in $events
 
 Remove Credential Provider Config
     [Documentation]    Remove the credential provider drop-in without restarting.
-    ...    The next test's setup restarts MicroShift.
     Remove Drop In MicroShift Config    ${CP_DROPIN}

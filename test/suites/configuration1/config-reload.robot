@@ -16,6 +16,7 @@ Suite Teardown      Run Keywords
 *** Variables ***
 ${RELOAD_PAUSE_DROP_IN}     99-test-config-reload-pause
 ${RELOAD_DNS_BASELINE}      ${EMPTY}
+${RELOAD_DNS_APPLIED}       ${False}
 
 
 *** Test Cases ***
@@ -35,10 +36,11 @@ Pending Config Is Applied Only After Live Reload Resumes
     Sleep    1s
     DNS Hosts ConfigMap Status Should Be    ${RELOAD_DNS_BASELINE}
 
+    ${previous}=    Snapshot Config Reload Attempts
     Write Reload Test Configuration    true    ${target}
+    Wait For In-Process Config Reload    ${pid}    ${previous}    dns.hosts.status
+    VAR    ${RELOAD_DNS_APPLIED}=    ${True}    scope=TEST
     Wait Until Keyword Succeeds    30s    1s    DNS Hosts ConfigMap Status Should Be    ${target}
-    ${current_pid}=    MicroShift Process ID
-    Should Be Equal    ${pid}    ${current_pid}
 
 
 *** Keywords ***
@@ -60,7 +62,11 @@ DNS Hosts ConfigMap Status Should Be
 
 Restore Live Reload Test Configuration
     [Documentation]    Remove the test override and wait for the original DNS hosts state.
-    Remove Drop In MicroShift Config    ${RELOAD_PAUSE_DROP_IN}
+    IF    $RELOAD_DNS_APPLIED
+        Remove MicroShift Config Drop In Live    ${RELOAD_PAUSE_DROP_IN}    dns.hosts.status
+    ELSE
+        Remove Drop In MicroShift Config    ${RELOAD_PAUSE_DROP_IN}
+    END
     IF    $RELOAD_DNS_BASELINE
         Wait Until Keyword Succeeds    30s    1s    DNS Hosts ConfigMap Status Should Be    ${RELOAD_DNS_BASELINE}
     END

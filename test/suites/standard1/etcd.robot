@@ -5,7 +5,6 @@ Resource            ../../resources/common.resource
 Resource            ../../resources/systemd.resource
 Resource            ../../resources/microshift-config.resource
 Resource            ../../resources/microshift-process.resource
-Library             Collections
 
 Suite Setup         Setup
 Suite Teardown      Teardown
@@ -22,14 +21,7 @@ ${ETCD_ENDPOINT}            https://localhost:2379
 ${ETCDCTL_LOCAL_PATH}       ${EXECDIR}/../_output/bin/etcdctl
 ${ETCDCTL_BIN}              /tmp/etcdctl
 ${ETCDCTL_CMD}              ${ETCDCTL_BIN} --cacert=${ETCD_CA_CERT} --cert=${ETCD_CLIENT_CERT} --key=${ETCD_CLIENT_KEY} --endpoints=${ETCD_ENDPOINT}
-${MEMLIMIT256}              SEPARATOR=\n
-...                         ---
-...                         etcd:
-...                         \ \ memoryLimitMB: 256
-${MEMLIMIT0}                SEPARATOR=\n
-...                         ---
-...                         etcd:
-...                         \ \ memoryLimitMB: 0
+${ETCD_RELOAD_DROP_IN}      ${EMPTY}
 
 
 *** Test Cases ***
@@ -39,6 +31,7 @@ Etcd Database Defragment Manually
     ...    Creates artificial fragmentation first to ensure defrag has
     ...    meaningful work to do regardless of the initial DB state
     ...    (e.g. after etcd storage version migration).
+    [Setup]    Install Etcdctl
     Create Etcd Fragmentation
     ${size_before}=    Get Etcd Database Size
     Command Should Work    ${ETCDCTL_CMD} defrag
@@ -61,33 +54,33 @@ Etcd Runs As Transient Systemd Scope Unit
     Should Contain    ${before}    microshift.service
 
 Etcd Scope Follows MicroShift Lifecycle
-    [Documentation]    Verify that etcd scope stops with MicroShift and restarts with it.
+    [Documentation]    Verify that etcd stops with MicroShift and is healthy over TLS when it restarts.
     [Tags]    restart    slow
-    Stop MicroShift
-    Wait Until Etcd Scope Is Inactive
-    Start MicroShift
-    Wait For MicroShift
+    TRY
+        Stop MicroShift
+        Wait Until Etcd Scope Is Inactive
+    FINALLY
+        Start MicroShift
+    END
     Systemctl Check Service SubState    ${ETCD_SYSTEMD_UNIT}    running
-    [Teardown]    Run Keywords    Start MicroShift    AND    Wait For MicroShift
+    Install Etcdctl
+    Command Should Work    ${ETCDCTL_CMD} endpoint health
 
-Set MemoryHigh Limit Unlimited
-    [Documentation]    The default configuration should not limit RAM
-    ...
-    ...    Since we cannot assume that the default configuration file is
-    ...    being used, the test explicitly configures a '0' limit, which
-    ...    is equivalent to not having any configuration at all.
-    [Tags]    configuration    restart    slow
-    [Setup]    Setup With Custom Config    ${MEMLIMIT0}
-    Expect MemoryHigh    infinity
-    [Teardown]    Remove Drop In MicroShift Config    10-etcd
-
-Set MemoryHigh Limit 256MB
-    [Documentation]    Set the memory limit for etcd to 256MB and ensure it takes effect
-    [Tags]    configuration    restart    slow
-    [Setup]    Setup With Custom Config    ${MEMLIMIT256}
-    # Expecting the setting to be 256 * 1024 * 1024
-    Expect MemoryHigh    268435456
-    [Teardown]    Remove Drop In MicroShift Config    10-etcd
+Etcd MemoryHigh Reloads Without Restarting MicroShift
+    [Documentation]    Reload a finite etcd memory limit and restore the original limit without restarting MicroShift.
+    ...    On the default unlimited configuration, removing the override must restore unlimited MemoryHigh.
+    [Tags]    configuration    slow
+    [Setup]    Capture Etcd Reload Baseline
+    VAR    ${current}=    ${ETCD_RELOAD_BASELINE}[memory_high]
+    ${limit_mb}=    Evaluate    256 if $current == "infinity" else max(256, int($current) // (1024 * 1024) + 128)
+    Apply Etcd Memory Limit    ${limit_mb}
+    ${expected}=    Evaluate    str($limit_mb * 1024 * 1024)
+    Expect MemoryHigh    ${expected}
+    ${etcd_pid}=    MicroShift Etcd Process ID
+    Should Not Be Empty    ${etcd_pid}
+    Should Not Be Equal    ${etcd_pid}    ${ETCD_RELOAD_BASELINE}[etcd_pid]
+    MicroShift Is Ready
+    [Teardown]    Restore Etcd Memory Limit
 
 
 *** Keywords ***
@@ -96,24 +89,11 @@ Setup
     Check Required Env Variables
     Login MicroShift Host
     Setup Kubeconfig    # for readiness checks
-    Install Etcdctl
 
 Teardown
     [Documentation]    Test suite teardown
-    Restore Default Config
     Logout MicroShift Host
     Remove Kubeconfig
-
-Restore Default Config
-    [Documentation]    Remove any custom config and restart MicroShift
-    Remove Drop In MicroShift Config    10-etcd
-    Restart MicroShift
-
-Setup With Custom Config
-    [Documentation]    Install a custom config and restart MicroShift
-    [Arguments]    ${config_content}
-    Drop In MicroShift Config    ${config_content}    10-etcd
-    Restart MicroShift
 
 Expect MemoryHigh
     [Documentation]    Verify that the MemoryHigh setting for etcd matches the expected value
@@ -122,6 +102,35 @@ Expect MemoryHigh
     # Using integer comparison is complicated here because sometimes
     # the returned or expected value is 'infinity'.
     Should Be Equal    ${expected}    ${actual}
+
+Capture Etcd Reload Baseline
+    [Documentation]    Record the running scope's memory limit and PID before editing config.
+    Systemctl Check Service SubState    ${ETCD_SYSTEMD_UNIT}    running
+    ${memory_high}=    Get Systemd Setting    ${ETCD_SYSTEMD_UNIT}    MemoryHigh
+    ${etcd_pid}=    MicroShift Etcd Process ID
+    Should Not Be Empty    ${etcd_pid}
+    VAR    &{ETCD_RELOAD_BASELINE}=
+    ...    memory_high=${memory_high}
+    ...    etcd_pid=${etcd_pid}
+    ...    scope=TEST
+
+Apply Etcd Memory Limit
+    [Documentation]    Set a new memory limit and wait for the reload to apply.
+    [Arguments]    ${limit_mb}
+    ${config}=    Catenate    SEPARATOR=\n
+    ...    etcd:
+    ...    \ \ memoryLimitMB: ${limit_mb}
+    ${suffix}=    Generate Random String    8    [LOWER][NUMBERS]
+    VAR    ${ETCD_RELOAD_DROP_IN}=    99-etcd-memory-reload-${suffix}    scope=TEST
+    Drop In MicroShift Config Hot Reload    ${config}    ${ETCD_RELOAD_DROP_IN}    etcd.memoryLimitMB
+
+Restore Etcd Memory Limit
+    [Documentation]    Remove the test drop-in and confirm the original memory limit returned live.
+    IF    not $ETCD_RELOAD_DROP_IN    RETURN
+    ${event}    ${_}=    Remove MicroShift Config Drop In Live    ${ETCD_RELOAD_DROP_IN}
+    IF    $event is None    RETURN
+    Expect MemoryHigh    ${ETCD_RELOAD_BASELINE}[memory_high]
+    MicroShift Is Ready
 
 Etcd Scope Is Inactive
     [Documentation]    Check that the etcd scope unit is not active.

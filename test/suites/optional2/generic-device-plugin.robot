@@ -2,22 +2,23 @@
 Documentation       Generic Device Plugin
 
 Resource            ../../resources/microshift-config.resource
-Resource            ../../resources/microshift-process.resource
+Resource            ../../resources/microshift-host.resource
 Resource            ../../resources/optional-config.resource
-Resource            ../../resources/ostree-health.resource
 Variables           strings.py
 Library             strings.py
 
 Suite Setup         Setup Suite With Optionals
-Suite Teardown      Teardown Suite With GDP Cleanup And Optionals
+Suite Teardown      Teardown Suite With Optionals
 
 Test Tags           generic-device-plugin
 
 
 *** Variables ***
-${NAMESPACE}        ${EMPTY}
-${DEVICE_COUNT}     5
-${WAIT_TIMEOUT}     5m
+${NAMESPACE}               ${EMPTY}
+${DEVICE_COUNT}            5
+${WAIT_TIMEOUT}            5m
+${GDP_DROPIN_ATTEMPTED}     ${FALSE}
+${GDP_DROPIN_APPLIED}       ${FALSE}
 
 
 *** Test Cases ***
@@ -76,13 +77,15 @@ Verify FUSE device allocation and accessibility
     Should Be Equal As Integers    ${allocation_matches}[0][0]    4
     Should Be Equal As Integers    ${allocation_matches}[0][1]    4
 
+    [Teardown]    FUSE Test Teardown
+
 
 *** Keywords ***
 GDP Test Setup
     [Documentation]    Common setup for GDP tests - configures GDP, enables serialsim, prepares environment
     [Arguments]    ${config_content}
-    Enable And Configure GDP    ${config_content}
     Enable Serialsim
+    Enable And Configure GDP    ${config_content}
     Copy Script To Host
     Wait Until Device Is Allocatable
     Command Should Work    crictl pull registry.access.redhat.com/ubi9/ubi:9.8
@@ -90,20 +93,35 @@ GDP Test Setup
 
 GDP Test Teardown
     [Documentation]    Common teardown for GDP tests - stops script, cleans up resources, disables GDP
-    Stop Script On Host
-    Cleanup Test Resources
-    Disable GDP
+    Run Keywords
+    ...    Stop Script On Host
+    ...    AND    Cleanup Test Resources
+    ...    AND    Disable GDP
 
 Enable And Configure GDP
     [Documentation]    Enables GDP and adds fake device path in MicroShift configuration
-    [Arguments]    ${config_content}=${GDP_CONFIG_DROPIN}    ${dropin_name}=10-gdp
-    Drop In MicroShift Config    ${config_content}    ${dropin_name}
-    Restart MicroShift
+    [Arguments]    ${config_content}
+    VAR    ${GDP_DROPIN_ATTEMPTED}=    ${TRUE}    scope=TEST
+    Drop In MicroShift Config Hot Reload
+    ...    ${config_content}    10-gdp-${NAMESPACE}    genericDevicePlugin.devices    genericDevicePlugin.status
+    VAR    ${GDP_DROPIN_APPLIED}=    ${TRUE}    scope=TEST
 
 Disable GDP
-    [Documentation]    Removes GDP configuration drop-in (without restart)
-    [Arguments]    ${dropin_name}=10-gdp
-    Remove Drop In MicroShift Config    ${dropin_name}
+    [Documentation]    Restore the GDP configuration after deleting the test workloads.
+    IF    ${GDP_DROPIN_APPLIED}
+        Remove MicroShift Config Drop In Live
+        ...    10-gdp-${NAMESPACE}    genericDevicePlugin.devices    genericDevicePlugin.status
+    ELSE IF    ${GDP_DROPIN_ATTEMPTED}
+        Remove Drop In MicroShift Config    10-gdp-${NAMESPACE}
+    END
+
+FUSE Test Teardown
+    [Documentation]    Delete the FUSE test pod before restoring GDP.
+    TRY
+        Oc Delete    pod/fuse-test-pod -n ${NAMESPACE} --ignore-not-found
+    FINALLY
+        Disable GDP
+    END
 
 Enable Serialsim
     [Documentation]    Enables the serialsim kernel module.
@@ -132,8 +150,7 @@ Stop Script On Host
 
 Cleanup Test Resources
     [Documentation]    Cleans up test resources including configmap and job
-    Oc Delete    job/gdp-test -n ${NAMESPACE}
-    Oc Delete    configmap/gdp-script -n ${NAMESPACE}
+    Oc Delete    job/gdp-test configmap/gdp-script -n ${NAMESPACE} --ignore-not-found
 
 Create Test Job
     [Documentation]    Creates Job that spawns test Pod running to completion.
@@ -202,15 +219,15 @@ Remove Dummy TtyUSB Devices
 TtyUSB Glob Test Setup
     [Documentation]    Setup for ttyUSB glob pattern test - creates devices, configures GDP, waits for allocation
     Create TtyUSB Devices
-    Drop In MicroShift Config    ${GDP_CONFIG_SERIAL_GLOB}    10-gdp
-    Restart MicroShift
+    Enable And Configure GDP    ${GDP_CONFIG_SERIAL_GLOB}
     Wait Until Device Is Allocatable    ${DEVICE_COUNT}
 
 TtyUSB Glob Test Teardown
     [Documentation]    Cleanup for ttyUSB glob pattern test
-    Oc Delete    pod --all -n ${NAMESPACE}
-    Remove Dummy TtyUSB Devices
-    Disable GDP
+    Run Keywords
+    ...    Oc Delete    pod --all -n ${NAMESPACE}
+    ...    AND    Disable GDP
+    ...    AND    Remove Dummy TtyUSB Devices
 
 Verify Node Device Allocation
     [Documentation]    Verifies device allocation on the node matches expected total
@@ -252,10 +269,8 @@ Setup Suite With Optionals
     ${ns}=    Create Unique Namespace
     VAR    ${NAMESPACE}=    ${ns}    scope=SUITE
 
-Teardown Suite With GDP Cleanup And Optionals
-    [Documentation]    Suite teardown that cleans up GDP configuration and restores optionals config
-    Remove Drop In MicroShift Config    10-gdp
-    Restart MicroShift
-    Wait For MicroShift Healthcheck Success
-    Teardown MicroShift With Optionals
-    Teardown Suite With Namespace
+Teardown Suite With Optionals
+    [Documentation]    Restore the original optional component configuration and remove the test namespace.
+    Run Keywords
+    ...    Teardown MicroShift With Optionals
+    ...    AND    Teardown Suite With Namespace

@@ -5,8 +5,6 @@ Documentation       Router TLS and certificate configuration tests (disruptive)
 
 Resource            ../../resources/common.resource
 Resource            ../../resources/oc.resource
-Resource            ../../resources/microshift-config.resource
-Resource            ../../resources/microshift-process.resource
 Resource            ../../resources/ostree-health.resource
 Resource            ../../resources/router.resource
 Variables           configs.py
@@ -15,7 +13,7 @@ Library             configs.py
 Suite Setup         Setup Suite With Namespace
 Suite Teardown      Teardown Suite With Namespace
 
-Test Tags           restart    slow
+Test Tags           slow
 
 
 *** Variables ***
@@ -29,7 +27,11 @@ Custom Default Certificate
     ...    OCP-80508
     [Setup]    Prepare Custom Cert For Test    80508    route-edge80508.${BASE_DOMAIN}
 
-    Setup Router Config And Restart    ${CONFIG_CUSTOM_CERT}
+    Drop In MicroShift Config Hot Reload
+    ...    ${CONFIG_CUSTOM_CERT}
+    ...    10-router-${NAMESPACE}
+    ...    ingress.certificateSecret
+    Wait For Router Ready
 
     Create OC Route And Admit    ${NAMESPACE}    edge    route-edge    service-unsecure    --hostname=${CERT_EDGE_HOST}
     Verify Custom Cert Is Active
@@ -42,7 +44,7 @@ Custom Default Certificate
     Wait Until HTTPS Curl Succeeds From Pod
     ...    ${CLIENT_POD_NAME}    ${NAMESPACE}    https://${CERT_EDGE_HOST}    ${resolve}
     [Teardown]    Run Keywords
-    ...    Remove Router Config And Restart
+    ...    Remove Router Config Live
     ...    AND    Run With Kubeconfig    oc delete secret router-test-cert -n ${ROUTER_NS} --ignore-not-found
     ...    AND    Cleanup Test Workloads
 
@@ -51,43 +53,48 @@ Old And Intermediate TLS Profiles
     ...    profile and verify updated cipher settings, then restore Intermediate.
     ...    OCP-80510
 
+    Wait For Router Ready
     Router Pod Env Should Have Value    SSL_MIN_VERSION    TLSv1.2
-    ${ciphers}=    Oc Get JsonPath
-    ...    pod    ${ROUTER_NS}    ${EMPTY}    .items[*].spec.containers[*].env[?(@.name=="ROUTER_CIPHERSUITES")].value
+    ${ciphers}=    Get Router Pod Env    ROUTER_CIPHERSUITES
     Should Contain    ${ciphers}    TLS_AES_128_GCM_SHA256
 
-    Setup Router Config And Restart    ${CONFIG_OLD_TLS}
+    Drop In MicroShift Config Hot Reload    ${CONFIG_OLD_TLS}    10-router-${NAMESPACE}    ingress.tlsSecurityProfile
+    Wait For Router Ready
     Router Pod Env Should Have Value    SSL_MIN_VERSION    TLSv1.1
-    ${ciphers}=    Oc Get JsonPath
-    ...    pod    ${ROUTER_NS}    ${EMPTY}    .items[*].spec.containers[*].env[?(@.name=="ROUTER_CIPHERS")].value
+    ${ciphers}=    Get Router Pod Env    ROUTER_CIPHERS
     Should Contain    ${ciphers}    DES-CBC3-SHA
 
-    Setup Router Config And Restart    ${CONFIG_INTERMEDIATE_TLS}
+    Remove Router Config Live
     Router Pod Env Should Have Value    SSL_MIN_VERSION    TLSv1.2
-    ${ciphers}=    Oc Get JsonPath
-    ...    pod    ${ROUTER_NS}    ${EMPTY}    .items[*].spec.containers[*].env[?(@.name=="ROUTER_CIPHERSUITES")].value
+    ${ciphers}=    Get Router Pod Env    ROUTER_CIPHERSUITES
     Should Contain    ${ciphers}    TLS_AES_128_GCM_SHA256
-    [Teardown]    Remove Router Config And Restart
+    [Teardown]    Remove Router Config Live
 
 Modern And Custom TLS Profiles
     [Documentation]    Verify Modern TLS profile enforces TLSv1.3 in env vars and haproxy config,
     ...    then apply a Custom profile with specific ciphers.
     ...    OCP-80514
 
-    Setup Router Config And Restart    ${CONFIG_MODERN_TLS}
+    Drop In MicroShift Config Hot Reload
+    ...    ${CONFIG_MODERN_TLS}
+    ...    10-router-${NAMESPACE}
+    ...    ingress.tlsSecurityProfile
+    Wait For Router Ready
     Router Pod Env Should Have Value    SSL_MIN_VERSION    TLSv1.3
-    ${ciphers}=    Oc Get JsonPath
-    ...    pod    ${ROUTER_NS}    ${EMPTY}    .items[*].spec.containers[*].env[?(@.name=="ROUTER_CIPHERSUITES")].value
+    ${ciphers}=    Get Router Pod Env    ROUTER_CIPHERSUITES
     Should Contain    ${ciphers}    TLS_AES_128_GCM_SHA256
     ${haproxy}=    Read Haproxy Config
     Should Contain    ${haproxy}    ssl-default-bind-options ssl-min-ver TLSv1.3
 
-    Setup Router Config And Restart    ${CONFIG_CUSTOM_TLS}
+    Drop In MicroShift Config Hot Reload
+    ...    ${CONFIG_CUSTOM_TLS}
+    ...    10-router-${NAMESPACE}
+    ...    ingress.tlsSecurityProfile
+    Wait For Router Ready
     Router Pod Env Should Have Value    SSL_MIN_VERSION    TLSv1.2
-    ${ciphers}=    Oc Get JsonPath
-    ...    pod    ${ROUTER_NS}    ${EMPTY}    .items[*].spec.containers[*].env[?(@.name=="ROUTER_CIPHERS")].value
+    ${ciphers}=    Get Router Pod Env    ROUTER_CIPHERS
     Should Contain    ${ciphers}    DHE-RSA-AES256-GCM-SHA384
-    [Teardown]    Remove Router Config And Restart
+    [Teardown]    Remove Router Config Live
 
 MTLS Optional And Required Policy
     [Documentation]    Verify mTLS with clientCertificatePolicy Required rejects connections without
@@ -96,7 +103,8 @@ MTLS Optional And Required Policy
     [Setup]    Prepare MTLS Cert For Test    80517    route-edge80517.${BASE_DOMAIN}
 
     Run With Kubeconfig    oc create configmap ocp80517 --from-file=ca-bundle.pem=${MTLS_TMPDIR}/ca.crt -n ${ROUTER_NS}
-    Setup Router Config And Restart    ${CONFIG_MTLS17_REQUIRED}
+    Drop In MicroShift Config Hot Reload    ${CONFIG_MTLS17_REQUIRED}    10-router-${NAMESPACE}
+    Wait For Router Ready
     Router Pod Env Should Have Value    ROUTER_MUTUAL_TLS_AUTH    required
     Deploy MTLS Test Workloads
     ${router_ip}=    Get Router Pod IP
@@ -106,7 +114,11 @@ MTLS Optional And Required Policy
     Curl Without Cert Should Return SSL Error
     ...    ${CLIENT_POD_NAME}    ${NAMESPACE}    https://${MTLS_EDGE_HOST}    ${resolve}
 
-    Setup Router Config And Restart    ${CONFIG_MTLS17_OPTIONAL}
+    Drop In MicroShift Config Hot Reload
+    ...    ${CONFIG_MTLS17_OPTIONAL}
+    ...    10-router-${NAMESPACE}
+    ...    ingress.clientTLS.clientCertificatePolicy
+    Wait For Router Ready
     Router Pod Env Should Have Value    ROUTER_MUTUAL_TLS_AUTH    optional
     ${router_ip}=    Get Router Pod IP
     VAR    ${resolve}=    ${MTLS_EDGE_HOST}:443:${router_ip}
@@ -115,7 +127,7 @@ MTLS Optional And Required Policy
     Wait Until HTTPS Curl Succeeds From Pod
     ...    ${CLIENT_POD_NAME}    ${NAMESPACE}    https://${MTLS_EDGE_HOST}    ${resolve}
     [Teardown]    Run Keywords
-    ...    Remove Router Config And Restart
+    ...    Remove Router Config Live
     ...    AND    Run With Kubeconfig    oc delete configmap ocp80517 -n ${ROUTER_NS} --ignore-not-found
     ...    AND    Cleanup Test Workloads
 

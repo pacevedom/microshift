@@ -27,6 +27,9 @@ API Server Rejects Requests During Startup
     ${found_429}=    Poll For 429 During Startup
     Should Be True    ${found_429}    API server did not return 429 during startup
 
+    Wait For MicroShift
+    Run With Kubeconfig    oc wait --for=condition=Ready nodes --all --timeout=2m
+
     [Teardown]    Restart MicroShift
 
 

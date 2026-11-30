@@ -6,12 +6,11 @@ Resource            ../../resources/microshift-config.resource
 Resource            ../../resources/microshift-host.resource
 Resource            ../../resources/microshift-process.resource
 Resource            ../../resources/oc.resource
-Library             ../../resources/DataFormats.py
 
 Suite Setup         Setup
 Suite Teardown      Teardown
 
-Test Tags           restart    slow
+Test Tags           slow
 
 
 *** Variables ***
@@ -59,48 +58,43 @@ ${ROTATION_INVALID}     SEPARATOR=\n
 
 
 *** Test Cases ***
-Invalid Audit Profile Prevents Startup
-    [Documentation]    An unrecognized audit profile should prevent MicroShift from starting.
-    Drop In MicroShift Config    ${PROFILE_INVALID}    10-audit
-    Stop MicroShift
-    Command Should Fail    timeout 30 systemctl start microshift
+Invalid Audit Profile Is Rejected Live
+    [Documentation]    An unrecognized audit profile should be rejected without stopping MicroShift.
+    VAR    ${audit_drop_in}=    ${TRUE}    scope=TEST
+    ${event}    ${events}=    Drop In MicroShift Config Hot Reload    ${PROFILE_INVALID}    10-audit
+    ...    outcome=Rejected
+    Should Contain    ${event}[note]    invalid value for apiserver.auditlog.profile
+    Run With Kubeconfig    oc get namespace ${TEST_NS}
 
-    [Teardown]    Run Keywords
-    ...    Remove Drop In MicroShift Config    10-audit
-    ...    AND    Restart MicroShift
+    [Teardown]    Restore Audit Config
 
-Invalid Audit Rotation Values Prevent Startup
-    [Documentation]    Non-integer rotation parameters should prevent MicroShift from starting.
-    Drop In MicroShift Config    ${ROTATION_INVALID}    10-audit
-    Stop MicroShift
-    Command Should Fail    timeout 30 systemctl start microshift
+Invalid Audit Rotation Values Are Rejected Live
+    [Documentation]    Non-integer rotation parameters should be rejected without stopping MicroShift.
+    VAR    ${audit_drop_in}=    ${TRUE}    scope=TEST
+    ${event}    ${events}=    Drop In MicroShift Config Hot Reload    ${ROTATION_INVALID}    10-audit
+    ...    outcome=Rejected
+    Should Contain    ${event}[note]    candidate failed loading or validation
+    Run With Kubeconfig    oc get namespace ${TEST_NS}
 
-    [Teardown]    Run Keywords
-    ...    Remove Drop In MicroShift Config    10-audit
-    ...    AND    Restart MicroShift
+    [Teardown]    Restore Audit Config
 
 Audit Profile None Produces No Logs
     [Documentation]    With profile None, no audit entries should be written.
-    Drop In MicroShift Config    ${PROFILE_NONE}    10-audit
-    Restart MicroShift
+    Apply Audit Config    ${PROFILE_NONE}
 
-    VAR    ${cm_name}=    audit-none-cm
+    ${cm_name}=    New Audit Configmap Name    none
     Oc Create    configmap ${cm_name} -n ${TEST_NS}
 
     ${count}=    Grep Audit Log Count    ${cm_name}
     Should Be Equal As Integers    ${count}    0
 
-    [Teardown]    Run Keywords
-    ...    Oc Delete    configmap ${cm_name} -n ${TEST_NS} --ignore-not-found
-    ...    AND
-    ...    Remove Drop In MicroShift Config    10-audit
+    [Teardown]    Clean Up Audit Configmap Test
 
 Audit Profile Default Logs Metadata Only
     [Documentation]    Default profile should log metadata but not request/response bodies.
-    Drop In MicroShift Config    ${PROFILE_DEFAULT}    10-audit
-    Restart MicroShift
+    Apply Audit Config    ${PROFILE_DEFAULT}
 
-    VAR    ${cm_name}=    audit-default-cm
+    ${cm_name}=    New Audit Configmap Name    default
     Oc Create    configmap ${cm_name} -n ${TEST_NS}
     Oc Get    configmap    ${TEST_NS}    ${cm_name}
 
@@ -110,18 +104,14 @@ Audit Profile Default Logs Metadata Only
     ${body_count}=    Grep Audit Log Bodies Count    ${cm_name}
     Should Be Equal As Integers    ${body_count}    0
 
-    [Teardown]    Run Keywords
-    ...    Oc Delete    configmap ${cm_name} -n ${TEST_NS} --ignore-not-found
-    ...    AND
-    ...    Remove Drop In MicroShift Config    10-audit
+    [Teardown]    Clean Up Audit Configmap Test
 
 Audit Profile WriteRequestBodies Logs Write Operations
     [Documentation]    WriteRequestBodies should log request bodies for write operations
     ...    (create, update, patch, delete) but not for read operations.
-    Drop In MicroShift Config    ${PROFILE_WRITE}    10-audit
-    Restart MicroShift
+    Apply Audit Config    ${PROFILE_WRITE}
 
-    VAR    ${cm_name}=    audit-write-cm
+    ${cm_name}=    New Audit Configmap Name    write
     Oc Create    configmap ${cm_name} -n ${TEST_NS}
     Oc Get    configmap    ${TEST_NS}    ${cm_name}
 
@@ -131,17 +121,13 @@ Audit Profile WriteRequestBodies Logs Write Operations
     ${read_bodies}=    Grep Audit Log Read Bodies    ${cm_name}
     Should Be Equal As Integers    ${read_bodies}    0
 
-    [Teardown]    Run Keywords
-    ...    Oc Delete    configmap ${cm_name} -n ${TEST_NS} --ignore-not-found
-    ...    AND
-    ...    Remove Drop In MicroShift Config    10-audit
+    [Teardown]    Clean Up Audit Configmap Test
 
 Audit Profile AllRequestBodies Logs All Operations
     [Documentation]    AllRequestBodies should log request bodies for all operations.
-    Drop In MicroShift Config    ${PROFILE_ALL}    10-audit
-    Restart MicroShift
+    Apply Audit Config    ${PROFILE_ALL}
 
-    VAR    ${cm_name}=    audit-all-cm
+    ${cm_name}=    New Audit Configmap Name    all
     Oc Create    configmap ${cm_name} -n ${TEST_NS}
     Oc Get    configmap    ${TEST_NS}    ${cm_name}
 
@@ -151,10 +137,7 @@ Audit Profile AllRequestBodies Logs All Operations
     ${read_bodies}=    Grep Audit Log Read Bodies    ${cm_name}
     Should Be True    ${read_bodies} > 0
 
-    [Teardown]    Run Keywords
-    ...    Oc Delete    configmap ${cm_name} -n ${TEST_NS} --ignore-not-found
-    ...    AND
-    ...    Remove Drop In MicroShift Config    10-audit
+    [Teardown]    Clean Up Audit Configmap Test
 
 Audit Log File Exists With Correct Permissions
     [Documentation]    Verify the audit log file exists at the expected path with correct
@@ -166,13 +149,13 @@ Audit Log File Exists With Correct Permissions
 Audit Log Rotation Respects Max File Size And Count
     [Documentation]    With maxFileSize=2 (MB) and maxFiles=2, audit log rotation should
     ...    produce exactly 2 backup files of approximately 2MB each.
-    Drop In MicroShift Config    ${ROTATION_CONFIG}    10-audit
-    Restart MicroShift
+    ${backups}=    List Audit Backups
+    Apply Audit Config    ${ROTATION_CONFIG}
 
     Wait Until Keyword Succeeds    60x    5s
-    ...    Audit Backup Files Should Match    2
+    ...    Audit Backup Files Should Match    2    ${backups}
 
-    [Teardown]    Remove Drop In MicroShift Config    10-audit
+    [Teardown]    Restore Audit Config
 
 
 *** Keywords ***
@@ -181,17 +164,56 @@ Setup
     Check Required Env Variables
     Login MicroShift Host
     Setup Kubeconfig
+    Command Should Work    test ! -e /etc/microshift/config.d/10-audit.yaml
+    ${config}=    Show Config    effective
+    VAR    ${audit_baseline}=    ${config}[apiServer][auditLog]    scope=SUITE
     Oc Delete    namespace ${TEST_NS} --ignore-not-found
     Oc Create    namespace ${TEST_NS}
 
 Teardown
-    [Documentation]    Restart MicroShift to restore clean state after the last test
-    ...    (per-test teardowns skip the restart), then clean up.
-    Remove Drop In MicroShift Config    10-audit
-    Restart MicroShift
+    [Documentation]    Clean up the test namespace and connection.
     Oc Delete    namespace ${TEST_NS} --ignore-not-found
     Remove Kubeconfig
     Logout MicroShift Host
+
+Apply Audit Config
+    [Documentation]    Apply only when the test config differs from the original audit settings.
+    [Arguments]    ${config}
+    ${parsed}=    Yaml Parse    ${config}
+    VAR    ${audit}=    ${parsed}[apiServer][auditLog]
+    ${fields}=    Evaluate
+    ...    sorted("apiServer.auditLog." + key for key, value in ($audit.items() - $audit_baseline.items()))
+    IF    not $fields    RETURN
+    VAR    ${audit_drop_in}=    ${TRUE}    scope=TEST
+    Drop In MicroShift Config Hot Reload    ${config}    10-audit    @{fields}
+    VAR    @{audit_reload_fields}=    @{fields}    scope=TEST
+
+Restore Audit Config
+    [Documentation]    Restore applied settings, or just remove an attempted or rejected drop-in.
+    ${attempted}=    Get Variable Value    \${audit_drop_in}    ${FALSE}
+    IF    not $attempted    RETURN
+    ${fields}=    Get Variable Value    \${audit_reload_fields}    ${EMPTY}
+    IF    $fields
+        Remove MicroShift Config Drop In Live    10-audit    @{fields}
+    ELSE
+        Remove Drop In MicroShift Config    10-audit
+    END
+
+New Audit Configmap Name
+    [Documentation]    Use a fresh resource name so old audit entries cannot satisfy an assertion.
+    [Arguments]    ${profile}
+    ${suffix}=    Evaluate    uuid.uuid4().hex    modules=uuid
+    VAR    ${audit_cm_name}=    audit-${profile}-${suffix}    scope=TEST
+    RETURN    ${audit_cm_name}
+
+Clean Up Audit Configmap Test
+    [Documentation]    Restore the audit config even if deleting the test resource fails.
+    ${name}=    Get Variable Value    \${audit_cm_name}    ${EMPTY}
+    TRY
+        IF    $name    Oc Delete    configmap ${name} -n ${TEST_NS} --ignore-not-found
+    FINALLY
+        Restore Audit Config
+    END
 
 Grep Audit Log Count
     [Documentation]    Count audit log entries matching the resource name
@@ -221,17 +243,24 @@ Grep Audit Log Read Bodies
     ...    grep '"${resource_name}"' ${AUDIT_LOG} | grep -E '"verb":"(get|list|watch)"' | grep -c '"responseObject"' || test $? -eq 1
     RETURN    ${stdout.strip()}
 
+List Audit Backups
+    [Documentation]    List the current rotated audit log files.
+    ${output}=    Command Should Work    find ${AUDIT_LOG_DIR} -name 'audit-*.log' -type f
+    RETURN    ${output.splitlines()}
+
 Audit Backup Files Should Match
     [Documentation]    Verify the expected number of audit backup files exist and each is at least 1MB.
     ...    Generates API traffic to fill audit logs while waiting.
-    [Arguments]    ${expected_count}
+    [Arguments]    ${expected_count}    ${old_backups}
     Generate API Traffic
-    ${stdout}=    Command Should Work
-    ...    find ${AUDIT_LOG_DIR} -name 'audit-*.log' -type f | wc -l
-    Should Be Equal As Strings    ${stdout.strip()}    ${expected_count}
+    ${backups}=    List Audit Backups
+    Length Should Be    ${backups}    ${expected_count}
+    FOR    ${backup}    IN    @{backups}
+        Should Not Contain    ${old_backups}    ${backup}    Backup predates this test: ${backup}
+    END
     ${size_count}=    Command Should Work
     ...    find ${AUDIT_LOG_DIR} -name 'audit-*.log' -type f -size +1M | wc -l
-    Should Be Equal As Strings    ${size_count.strip()}    ${expected_count}
+    Should Be Equal As Integers    ${size_count.strip()}    ${expected_count}
     ...    Rotated audit files should each be at least 1MB
 
 Generate API Traffic
@@ -241,7 +270,7 @@ Generate API Traffic
     FOR    ${i}    IN RANGE    20
         Run With Kubeconfig    oc get pods -A    allow_fail=True
         ${stdout}    ${rc}=    Run With Kubeconfig
-        ...    oc create configmap traffic-cm-${i} -n ${TEST_NS} --from-literal=data=padding${{" " * 4096}}
+        ...    oc create configmap traffic-cm-${i} -n ${TEST_NS} --from-literal=data=${{"x" * 4096}}
         ...    allow_fail=True    return_rc=True
         IF    ${rc} == 0
             ${successes}=    Evaluate    ${successes} + 1

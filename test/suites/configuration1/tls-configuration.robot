@@ -1,19 +1,18 @@
 *** Settings ***
-Documentation       Tests for configuration changes
+Documentation       Tests for applying and rejecting TLS policy changes while MicroShift is running
 
-Resource            ../../resources/fault-tests.resource
+Library             Collections
 Resource            ../../resources/microshift-config.resource
 Resource            ../../resources/microshift-process.resource
-Library             ../../resources/journalctl.py
 
 Suite Setup         Setup
 Suite Teardown      Teardown
+Test Setup          Begin TLS Reload Test
 
-Test Tags           restart    slow    tls-configuration
+Test Tags           slow    tls-configuration
 
 
 *** Variables ***
-${CURSOR}                           ${EMPTY}    # The journal cursor before restarting MicroShift
 ${TLS_12_CUSTOM_CIPHER}             SEPARATOR=\n
 ...                                 apiServer:
 ...                                 \ \ tls:
@@ -37,94 +36,57 @@ ${TLS_INVALID_VERSION}              SEPARATOR=\n
 ...                                 \ \ \ \ - TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
 ...                                 \ \ \ \ minVersion: VersionTLSInvalid
 ${APISERVER_ETCD_CLIENT_CERT}       /var/lib/microshift/certs/etcd-signer/apiserver-etcd-client
+@{TLS_12_CIPHERS}
+...                                 TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+...                                 TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+@{TLS_13_CIPHERS}
+...                                 TLS_AES_128_GCM_SHA256
+...                                 TLS_AES_256_GCM_SHA384
+...                                 TLS_CHACHA20_POLY1305_SHA256
+${TLS_RELOAD_DROP_IN}               ${EMPTY}
+@{TLS_RELOAD_SERVICES}
+...                                 etcd
+...                                 infrastructure-services-manager
+...                                 kube-apiserver
+...                                 kube-controller-manager
+...                                 kube-scheduler
+...                                 kubelet
+...                                 route-controller-manager
 
 
 *** Test Cases ***
 Custom TLS 1_2 configuration
-    [Documentation]    Configure a custom cipher suite using TLSv1.2 as min version and verify it is used
-    [Setup]    Setup TLS Configuration    ${TLS_12_CUSTOM_CIPHER}
-
-    ${config}=    Show Config    effective
-    Should Be Equal    ${config.apiServer.tls.minVersion}    VersionTLS12
-    Length Should Be    ${config.apiServer.tls.cipherSuites}    2
-    Should Contain    ${config.apiServer.tls.cipherSuites}    TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
-    Should Contain    ${config.apiServer.tls.cipherSuites}    TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
-
-    # on TLSv1.2, openssl ciphers string codes (defined by IANA) does not excatly match openshift ones
-    # custom cipher defined for this test
-    Check TLS Endpoints    0    TLSv1.2    ECDHE-RSA-CHACHA20-POLY1305    # TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
-    Check TLS Endpoints    1    TLSv1.3    ECDHE-RSA-CHACHA20-POLY1305    # TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
-
-    # mandatory cipher needed for internal enpoints (i.e. etcd), set if not defined by the user
-    Check TLS Endpoints    0    TLSv1.2    ECDHE-RSA-AES128-GCM-SHA256    # TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
-    Check TLS Endpoints    1    TLSv1.3    ECDHE-RSA-AES128-GCM-SHA256    # TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
-
-    # when TLSv1.2 is set as min version, TLSv1.3 must also work
-    Check TLS Endpoints    1    TLSv1.2    TLS_AES_128_GCM_SHA256
-    Check TLS Endpoints    0    TLSv1.3    TLS_AES_128_GCM_SHA256
-
-    [Teardown]    Run Keywords
-    ...    Remove TLS Drop In Config
-    ...    Restart MicroShift
+    [Documentation]    Live-reload TLS 1.2 with a custom cipher and verify endpoint behavior.
+    Apply TLS Policy    ${TLS_12_CUSTOM_CIPHER}    VersionTLS12    @{TLS_12_CIPHERS}
+    MicroShift Should Still Be Ready
+    # The custom cipher and the AES fallback must both work with TLS 1.2.
+    Check TLS Endpoints    -tls1_2 -cipher ECDHE-RSA-CHACHA20-POLY1305    Ciphersuite: ECDHE-RSA-CHACHA20-POLY1305
+    Check TLS Endpoints    -tls1_2 -cipher ECDHE-RSA-AES128-GCM-SHA256    Ciphersuite: ECDHE-RSA-AES128-GCM-SHA256
+    Check TLS Endpoints    -tls1_2 -cipher ECDHE-RSA-AES256-GCM-SHA384    alert handshake failure    expected_rc=1
+    Check TLS Endpoints    -tls1_3 -ciphersuites TLS_AES_128_GCM_SHA256    Ciphersuite: TLS_AES_128_GCM_SHA256
+    [Teardown]    Restore TLS Policy Live
 
 Custom TLS 1_3 configuration
-    [Documentation]    Configure API server to use TLSv1.3 as min version and verify only that version works
-    ...    TLSv1.2 must fail and cipher suites for TLSv1.3 can not be config by the user, always 3 are enabled.
-    [Setup]    Setup TLS Configuration    ${TLS_13_MIN_VERSION}
-
-    ${config}=    Show Config    effective
-    Should Be Equal    ${config.apiServer.tls.minVersion}    VersionTLS13
-    Length Should Be    ${config.apiServer.tls.cipherSuites}    3
-    Should Contain    ${config.apiServer.tls.cipherSuites}    TLS_AES_128_GCM_SHA256
-    Should Contain    ${config.apiServer.tls.cipherSuites}    TLS_AES_256_GCM_SHA384
-    Should Contain    ${config.apiServer.tls.cipherSuites}    TLS_CHACHA20_POLY1305_SHA256
-
-    # checking the 3 ciphers available for TLSv1.3 on openshift
-    Check TLS Endpoints    1    TLSv1.2    TLS_AES_128_GCM_SHA256
-    Check TLS Endpoints    0    TLSv1.3    TLS_AES_128_GCM_SHA256
-    Check TLS Endpoints    1    TLSv1.2    TLS_AES_256_GCM_SHA384
-    Check TLS Endpoints    0    TLSv1.3    TLS_AES_256_GCM_SHA384
-    Check TLS Endpoints    1    TLSv1.2    TLS_CHACHA20_POLY1305_SHA256
-    Check TLS Endpoints    0    TLSv1.3    TLS_CHACHA20_POLY1305_SHA256
-
-    [Teardown]    Run Keywords
-    ...    Remove TLS Drop In Config
-    ...    Restart MicroShift
-
-TLS Policy Changes In The Same MicroShift Process
-    [Documentation]    Apply TLS 1.3 and restore TLS 1.2 without restarting the MicroShift process.
-    [Setup]    Setup TLS Configuration    ${TLS_12_CUSTOM_CIPHER}
-    ${pid}=    MicroShift Process ID
-    ${cursor}=    Get Journal Cursor
-    Drop In MicroShift Config    ${TLS_13_MIN_VERSION}    10-tls
-    Pattern Should Appear In Log Output    ${cursor}    MicroShift config reload applied
-    Check TLS Endpoints    1    TLSv1.2    ECDHE-RSA-AES128-GCM-SHA256
-    Check TLS Endpoints    0    TLSv1.3    TLS_AES_128_GCM_SHA256
-    MicroShift Is Ready
-    ${current_pid}=    MicroShift Process ID
-    Should Be Equal    ${current_pid}    ${pid}
-
-    ${cursor}=    Get Journal Cursor
-    Drop In MicroShift Config    ${TLS_12_CUSTOM_CIPHER}    10-tls
-    Pattern Should Appear In Log Output    ${cursor}    MicroShift config reload applied
-    Check TLS Endpoints    0    TLSv1.2    ECDHE-RSA-AES128-GCM-SHA256
-    MicroShift Is Ready
-    ${current_pid}=    MicroShift Process ID
-    Should Be Equal    ${current_pid}    ${pid}
-
-    [Teardown]    Restore Valid TLS Configuration
+    [Documentation]    Live-reload TLS 1.3 and verify supported ciphers and TLS 1.2 rejection.
+    Apply TLS Policy    ${TLS_13_MIN_VERSION}    VersionTLS13    @{TLS_13_CIPHERS}
+    MicroShift Should Still Be Ready
+    FOR    ${cipher}    IN    @{TLS_13_CIPHERS}
+        Check TLS Endpoints    -tls1_3 -ciphersuites ${cipher}    Ciphersuite: ${cipher}
+    END
+    Check TLS Endpoints    -tls1_2    alert protocol version    expected_rc=1
+    [Teardown]    Restore TLS Policy Live
 
 TLS Config: Unsupported Cipher Suite
-    [Documentation]    Test behavior when TLS version is set to an unsupported cipher suite
-    [Setup]    Setup Invalid TLS Configuration    ${TLS_INVALID_CIPHER}
-    Check Journal Logs    config    tls_invalid_cipher
-    [Teardown]    Restore Valid TLS Configuration
+    [Documentation]    Reject an unsupported cipher suite at runtime and keep serving the original policy.
+    Invalid TLS Policy Should Be Rejected
+    ...    ${TLS_INVALID_CIPHER}
+    ...    unsupported cipher suite TLS_INVALID_CIPHER for TLS version VersionTLS12
 
 TLS Config: Invalid TLS Version
-    [Documentation]    Test behavior when TLS version is set to an invalid value
-    [Setup]    Setup Invalid TLS Configuration    ${TLS_INVALID_VERSION}
-    Check Journal Logs    config    tls_invalid_version
-    [Teardown]    Restore Valid TLS Configuration
+    [Documentation]    Reject an invalid minimum TLS version at runtime and keep serving the original policy.
+    Invalid TLS Policy Should Be Rejected
+    ...    ${TLS_INVALID_VERSION}
+    ...    unsupported value VersionTLSInvalid for tls.MinVersion
 
 
 *** Keywords ***
@@ -133,91 +95,104 @@ Setup
     Check Required Env Variables
     Login MicroShift Host
     Setup Kubeconfig    # for readiness checks
+    ${config}=    Show Config    effective
+    VAR    ${TLS_BASELINE}=    ${config}[apiServer][tls]    scope=SUITE
 
 Teardown
     [Documentation]    Test suite teardown
     Logout MicroShift Host
     Remove Kubeconfig
 
-Save Journal Cursor
-    [Documentation]
-    ...    Save the journal cursor then restart MicroShift so we capture the
-    ...    shutdown messages and startup messages.
-    ${cursor}=    Get Journal Cursor
-    VAR    ${CURSOR}=    ${cursor}    scope=TEST
+Begin TLS Reload Test
+    [Documentation]    Record the running process and choose the drop-in this test owns.
+    ${pid}=    MicroShift Process ID
+    Should Not Be Empty    ${pid}
+    VAR    ${TLS_RELOAD_PID}=    ${pid}    scope=TEST
+    ${suffix}=    Generate Random String    8    [LOWER][NUMBERS]
+    VAR    ${TLS_RELOAD_DROP_IN}=    99-tls-reload-${suffix}    scope=TEST
 
-Setup TLS Configuration
-    [Documentation]    Apply the TLS configuration in the argument
-    [Arguments]    ${config}
-    Drop In MicroShift Config    ${config}    10-tls
-    Restart MicroShift
+Apply TLS Policy
+    [Documentation]    Apply a policy that differs from the baseline and confirm it was applied live.
+    [Arguments]    ${config}    ${min_version}    @{cipher_suites}
+    VAR    &{policy}=    minVersion=${min_version}    cipherSuites=${cipher_suites}
+    ${fields}=    TLS Changed Fields    ${TLS_BASELINE}    ${policy}
+    IF    not $fields    RETURN
+    ${event}    ${_}=    Drop In MicroShift Config Hot Reload    ${config}    ${TLS_RELOAD_DROP_IN}    @{fields}
+    TLS Reload Should Target All Services    ${event}
 
-Setup Invalid TLS Configuration
-    [Documentation]    Apply the TLS configuration in the argument
-    [Arguments]    ${config}
-    Drop In MicroShift Config    ${config}    10-tls
-    Save Journal Cursor
-    Run Keyword And Expect Error    0 != 1    Restart MicroShift
+TLS Changed Fields
+    [Documentation]    Return the TLS field names that should appear in the outcome event.
+    [Arguments]    ${before}    ${after}
+    VAR    @{fields}=
+    IF    $before["cipherSuites"] != $after["cipherSuites"]
+        Append To List    ${fields}    apiServer.tls.cipherSuites
+    END
+    IF    $before["minVersion"] != $after["minVersion"]
+        Append To List    ${fields}    apiServer.tls.minVersion
+    END
+    RETURN    ${fields}
 
-Remove TLS Drop In Config
-    [Documentation]    Remove the previously created drop-in config for storage
-    Remove Drop In MicroShift Config    10-tls
+Invalid TLS Policy Should Be Rejected
+    [Documentation]    Wait for the watcher to reject the edit, then verify the reason and the live TLS policy.
+    [Arguments]    ${config}    ${reason}
+    TRY
+        ${event}    ${_}=    Drop In MicroShift Config Hot Reload
+        ...    ${config}    ${TLS_RELOAD_DROP_IN}    outcome=Rejected    timeout=30s
+        Should Contain    ${event}[note]    ${reason}
+        TLS Baseline Should Still Be Active
+    FINALLY
+        Remove Drop In MicroShift Config    ${TLS_RELOAD_DROP_IN}
+    END
 
-Restore Valid TLS Configuration
-    [Documentation]    Restore the TLS configuration
-    Remove TLS Drop In Config
-    Restart MicroShift
+TLS Reload Should Target All Services
+    [Documentation]    Check the applied event lists every service targeted by a TLS change.
+    [Arguments]    ${event}
+    ${services}=    Evaluate    set($event["note"].partition("; services: ")[2].split(", "))
+    ${expected}=    Evaluate    set($TLS_RELOAD_SERVICES)
+    Should Be Equal    ${services}    ${expected}
+
+MicroShift Should Still Be Ready
+    [Documentation]    Confirm the original MicroShift process is still running and the API is ready.
+    ${pid}=    MicroShift Process ID
+    Should Be Equal    ${pid}    ${TLS_RELOAD_PID}
+    MicroShift Is Ready
+
+TLS Baseline Should Still Be Active
+    [Documentation]    Verify that the original process is ready and serves the original minimum TLS version.
+    MicroShift Should Still Be Ready
+    Check TLS Endpoints    -tls1_3    Protocol version: TLSv1.3
+    IF    $TLS_BASELINE["minVersion"] == "VersionTLS13"
+        Check TLS Endpoints    -tls1_2    alert protocol version    expected_rc=1
+    ELSE
+        Check TLS Endpoints    -tls1_2    Protocol version: TLSv1.2
+    END
+
+Restore TLS Policy Live
+    [Documentation]    Remove the test drop-in and verify the original TLS policy was restored live.
+    IF    not $TLS_RELOAD_DROP_IN    RETURN
+    ${event}    ${_}=    Remove MicroShift Config Drop In Live    ${TLS_RELOAD_DROP_IN}
+    IF    $event is not None    TLS Reload Should Target All Services    ${event}
+    TLS Baseline Should Still Be Active
 
 Openssl Connect Command
-    [Documentation]    Run Openssl Connect Command in the remote server
-    [Arguments]    ${host_and_port}    ${args}    ${expected_rc}    ${expected_str}
-    ${stdout}    ${rc}=    Execute Command
-    ...    openssl s_client -connect ${host_and_port} ${args} <<< "Q"
-    ...    sudo=True    return_stdout=True    return_stderr=False    return_rc=True
-    Should Be Equal As Integers    ${rc}    ${expected_rc}
-    IF    "${rc}" == "0"    Should Contain    ${stdout}    ${expected_str}
+    [Documentation]    Verify the negotiated cipher or the specific TLS alert reported by OpenSSL.
+    [Arguments]    ${port}    ${args}    ${expected}    ${expected_rc}
+    ${stderr}    ${rc}=    Execute Command
+    ...    timeout 5s openssl s_client -brief -connect localhost:${port} ${args} </dev/null
+    ...    sudo=True    return_stdout=False    return_stderr=True    return_rc=True
+    Should Be Equal As Integers    ${rc}    ${expected_rc}    msg=${stderr}
+    Should Contain    ${stderr}    ${expected}
 
 Check TLS Endpoints
-    [Documentation]    Run Openssl Connect Command to check k8s internal endpoints
-    [Arguments]    ${return_code}    ${tls_version}    ${cipher}
-
-    ${cipher_available}=    Is Cipher Available    ${cipher}
-    IF    ${cipher_available} == ${FALSE}    RETURN
-
-    IF    "${tls_version}" == "TLSv1.2"
-        VAR    ${TLS_AND_CIPHER_ARGS}=    -tls1_2 -cipher ${cipher}    scope=TEST
-    ELSE IF    "${tls_version}" == "TLSv1.3"
-        VAR    ${TLS_AND_CIPHER_ARGS}=    -tls1_3 -ciphersuites ${cipher}    scope=TEST
-    END
-
-    # API server, route controller manager, kubelet, controller manager, and scheduler endpoint ports
+    [Documentation]    Verify the TLS policy on the API server, controllers, kubelet, scheduler, and etcd.
+    [Arguments]    ${args}    ${expected}    ${expected_rc}=0
     FOR    ${port}    IN    6443    8445    10250    10257    10259
-        ${stdout}=    Wait Until Keyword Succeeds    10x    10s
-        ...    Openssl Connect Command    localhost:${port}
-        ...    ${TLS_AND_CIPHER_ARGS}
-        ...    ${return_code}
-        ...    ${tls_version}, Cipher is ${cipher}
+        Wait Until Keyword Succeeds    10s    1s
+        ...    Openssl Connect Command    ${port}    ${args}    ${expected}    ${expected_rc}
     END
 
-    # etcd endpoint, need to use cert and key because etcd requires mTLS
-    VAR    ${CERT_ARG}=    -cert ${APISERVER_ETCD_CLIENT_CERT}/client.crt    scope=TEST
-    VAR    ${KEY_ARG}=    -key ${APISERVER_ETCD_CLIENT_CERT}/client.key    scope=TEST
-    Wait Until Keyword Succeeds    10x    2s
-    ...    Openssl Connect Command    localhost:2379
-    ...    ${TLS_AND_CIPHER_ARGS} ${CERT_ARG} ${KEY_ARG}
-    ...    ${return_code}
-    ...    CONNECTED
-
-Check Journal Logs
-    [Documentation]    Verify system logs contain expected error messages for configuration errors
-    [Arguments]    ${error_type}    ${error_case}
-    ${output}    ${rc}=    Get Log Output With Pattern    ${CURSOR}    apiServer.tls
-    @{expected_lines}=    Get Expected Fault Messages    ${error_type}    ${error_case}
-    Compare Output Logs    ${output}    @{expected_lines}
-
-Is Cipher Available
-    [Documentation]    Check if openssl keywork is available from ssl list
-    [Arguments]    ${cipher}
-    ${stdout}    ${stderr}    ${rc}=    Execute Command    openssl ciphers ${cipher}
-    ...    sudo=True    return_stdout=True    return_stderr=True    return_rc=True
-    IF    "${rc}" == "0"    RETURN    ${TRUE}    ELSE    RETURN    ${FALSE}
+    # etcd requires mTLS.
+    Wait Until Keyword Succeeds    10s    1s
+    ...    Openssl Connect Command    2379
+    ...    ${args} -cert ${APISERVER_ETCD_CLIENT_CERT}/client.crt -key ${APISERVER_ETCD_CLIENT_CERT}/client.key
+    ...    ${expected}    ${expected_rc}

@@ -7,7 +7,6 @@ Documentation       End-to-end image pull tests for the kubelet image credential
 
 Resource            ../../resources/common.resource
 Resource            ../../resources/microshift-config.resource
-Resource            ../../resources/microshift-process.resource
 Resource            ../../resources/microshift-host.resource
 Resource            ../../resources/ostree.resource
 Resource            ../../resources/oc.resource
@@ -24,6 +23,7 @@ Test Tags           restart    slow
 *** Variables ***
 ${CURSOR}                   ${EMPTY}
 ${CP_DROPIN}                10-credential-provider
+${CP_LIVE_CONFIG_STATE}     untouched
 ${CP_CONFIGURED_LOG}        Kubelet image credential provider configured
 ${CP_BIN_DIR}               /usr/libexec/microshift/credential-providers
 ${CP_MOCK_PROVIDER}         ${CP_BIN_DIR}/mock-credential-provider
@@ -148,17 +148,19 @@ Setup
     Command Should Work    install -d -o root -g root -m 0755 ${CP_BIN_DIR}
     Upload String To File    ${CP_PROVIDER_CONFIG}    ${CP_CONFIG_FILE}
     Start Test Registries
-    # Install the good provider and restart once here. F3/F4/F5 all use it, so they
-    # avoid their own restart; only the negative test swaps to bad creds and back.
-    Install Good Mock Provider And Restart
+    Install Mock Provider    ${CP_MOCK_SCRIPT}
+    Apply Credential Provider Config
 
 Teardown
-    [Documentation]    Remove fixtures, stop the registries, restore CRI-O config, restart to a
-    ...    clean state. Each step is idempotent so a mid-suite failure still cleans up.
-    Remove Drop In MicroShift Config    ${CP_DROPIN}
+    [Documentation]    Restore the live kubelet configuration before removing the provider fixtures,
+    ...    and stop the registries and restore CRI-O configuration.
+    IF    $CP_LIVE_CONFIG_STATE == "applied"
+        Remove MicroShift Config Drop In Live    ${CP_DROPIN}    kubelet
+    ELSE IF    $CP_LIVE_CONFIG_STATE == "attempted"
+        Remove Drop In MicroShift Config    ${CP_DROPIN}
+    END
     Remove Test Registries And Crio Config
     Command Should Work    rm -rf ${CP_BIN_DIR} ${CP_CONFIG_FILE}
-    Restart MicroShift
     Teardown Suite With Namespace
 
 Start Test Registries
@@ -217,12 +219,6 @@ Push Test Image
     Command Should Work
     ...    skopeo copy --dest-tls-verify=false --dest-creds ${user}:${pass} docker://${CP_TEST_IMAGE} docker://${host}/${TEST_IMAGE_REPO}
 
-Install Good Mock Provider And Restart
-    [Documentation]    Install the valid-credentials mock provider and apply the config, restarting
-    ...    MicroShift and recording the journal cursor.
-    Install Mock Provider    ${CP_MOCK_SCRIPT}
-    Apply Credential Provider Config
-
 Swap Mock Provider To Bad
     [Documentation]    Replace the provider binary in place with the wrong-credentials version. No
     ...    MicroShift restart: the provider config is unchanged and caching is disabled, so kubelet
@@ -240,14 +236,12 @@ Install Mock Provider
     Command Should Work    chmod 0755 ${CP_MOCK_PROVIDER}
 
 Apply Credential Provider Config
-    [Documentation]    Apply the credential provider drop-in and restart MicroShift, recording the
-    ...    pre-restart journal cursor. The cursor is suite-scoped because the provider is installed in
-    ...    Suite Setup and the F3 test reads it without restarting itself; suite scope keeps it valid
-    ...    regardless of test execution order (--randomize all).
-    Drop In MicroShift Config    ${CP_VALID}    ${CP_DROPIN}
+    [Documentation]    Apply the credential provider drop-in live and save its journal cursor for F3.
     ${cursor}=    Get Journal Cursor
     VAR    ${CURSOR}=    ${cursor}    scope=SUITE
-    Restart MicroShift
+    VAR    ${CP_LIVE_CONFIG_STATE}=    attempted    scope=SUITE
+    Drop In MicroShift Config Hot Reload    ${CP_VALID}    ${CP_DROPIN}    kubelet
+    VAR    ${CP_LIVE_CONFIG_STATE}=    applied    scope=SUITE
 
 Deploy Pull Test Pod
     [Documentation]    Create a pod that force-pulls the given image, so the credential provider is

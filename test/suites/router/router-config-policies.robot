@@ -5,8 +5,6 @@ Documentation       Router tuning, admission policies, and log format tests (dis
 
 Resource            ../../resources/common.resource
 Resource            ../../resources/oc.resource
-Resource            ../../resources/microshift-config.resource
-Resource            ../../resources/microshift-process.resource
 Resource            ../../resources/ostree-health.resource
 Resource            ../../resources/router.resource
 Variables           configs.py
@@ -14,7 +12,7 @@ Variables           configs.py
 Suite Setup         Setup Suite With Namespace
 Suite Teardown      Teardown Suite With Namespace
 
-Test Tags           restart    slow
+Test Tags           slow
 
 
 *** Variables ***
@@ -30,13 +28,15 @@ Tuning Options Customization
     VAR    ${http_host}=    service-unsecure-ocp77349.${BASE_DOMAIN}
     Deploy Web Server
     Create OC Route    ${NAMESPACE}    http    route-http    service-unsecure    --hostname=${http_host}
+    Wait For Router Ready
     Verify Default Router Tuning Env Vars
     Verify Default Router Tuning Haproxy
-    Setup Router Config And Restart    ${CONFIG_TUNING_CUSTOM}
+    Drop In MicroShift Config Hot Reload    ${CONFIG_TUNING_CUSTOM}    10-router-${NAMESPACE}
+    Wait For Router Ready
     Verify Custom Router Tuning Env Vars
     Verify Custom Router Tuning Haproxy
     [Teardown]    Run Keywords
-    ...    Remove Router Config And Restart
+    ...    Remove Router Config Live
     ...    AND    Cleanup Test Workloads
 
 MTLS Subject Filter
@@ -47,13 +47,10 @@ MTLS Subject Filter
 
     Run With Kubeconfig
     ...    oc create configmap ocp80518 --from-file=ca-bundle.pem=${MTLS2_TMPDIR}/ca.crt -n ${ROUTER_NS}
-    Setup Router Config And Restart    ${CONFIG_MTLS18_SUBJECT_FILTER}
+    Drop In MicroShift Config Hot Reload    ${CONFIG_MTLS18_SUBJECT_FILTER}    10-router-${NAMESPACE}
+    Wait For Router Ready
 
-    ${env}=    Oc Get JsonPath
-    ...    pod
-    ...    ${ROUTER_NS}
-    ...    ${EMPTY}
-    ...    .items[*].spec.containers[*].env[?(@.name=="ROUTER_MUTUAL_TLS_AUTH_FILTER")].value
+    ${env}=    Get Router Pod Env    ROUTER_MUTUAL_TLS_AUTH_FILTER
     Should Contain    ${env}    example-test.com
 
     Deploy Web Server
@@ -72,7 +69,7 @@ MTLS Subject Filter
     Wait Until Curl With Cert File Returns 403
     ...    ${CLIENT_POD_NAME}    ${NAMESPACE}    https://${MTLS2_HOST2}    ${MTLS2_HOST2}:443:${router_ip}    usr2
     [Teardown]    Run Keywords
-    ...    Remove Router Config And Restart
+    ...    Remove Router Config Live
     ...    AND    Run With Kubeconfig    oc delete configmap ocp80518 -n ${ROUTER_NS} --ignore-not-found
     ...    AND    Cleanup Test Workloads
 
@@ -87,17 +84,17 @@ Wildcard Route Admission Policy
     VAR    ${wildcard_host}=    wildcard.${BASE_DOMAIN}
     VAR    ${any_host}=    any.${BASE_DOMAIN}
 
-    ${env}=    Oc Get JsonPath
-    ...    pod
-    ...    ${ROUTER_NS}
-    ...    ${EMPTY}
-    ...    .items[*].spec.containers[*].env[?(@.name=="ROUTER_ALLOW_WILDCARD_ROUTES")].value
-    Should Be Equal As Strings    ${env}    false
+    Wait For Router Ready
+    Router Pod Env Should Have Value    ROUTER_ALLOW_WILDCARD_ROUTES    false
     Create OC Route    ${NAMESPACE}    http    unsecure80520    service-unsecure
     ...    --hostname=${wildcard_host}    --wildcard-policy=Subdomain
     Route Should Not Be Admitted    unsecure80520
 
-    Setup Router Config And Restart    ${CONFIG_WILDCARD_ALLOWED}
+    Drop In MicroShift Config Hot Reload
+    ...    ${CONFIG_WILDCARD_ALLOWED}
+    ...    10-router-${NAMESPACE}
+    ...    ingress.routeAdmissionPolicy.wildcardPolicy
+    Wait For Router Ready
     Router Pod Env Should Have Value    ROUTER_ALLOW_WILDCARD_ROUTES    true
     Route Should Be Admitted    unsecure80520
     ${router_ip}=    Get Router Pod IP
@@ -106,11 +103,11 @@ Wildcard Route Admission Policy
     Wait Until Curl Succeeds From Pod
     ...    ${CLIENT_POD_NAME}    ${NAMESPACE}    http://${any_host}    ${any_host}:80:${router_ip}
 
-    Setup Router Config And Restart    ${CONFIG_WILDCARD_DISALLOWED}
+    Remove Router Config Live
     Router Pod Env Should Have Value    ROUTER_ALLOW_WILDCARD_ROUTES    false
     Route Should Not Be Admitted    unsecure80520
     [Teardown]    Run Keywords
-    ...    Remove Router Config And Restart
+    ...    Remove Router Config Live
     ...    AND    Cleanup Test Workloads
 
 HTTP Log Format
@@ -118,7 +115,8 @@ HTTP Log Format
     ...    output with the correct format.
     ...    OCP-82014
 
-    Setup Router Config And Restart    ${CONFIG_LOG_FORMAT_1}
+    Drop In MicroShift Config Hot Reload    ${CONFIG_LOG_FORMAT_1}    10-router-${NAMESPACE}
+    Wait For Router Ready
     Deploy Web Server
     Deploy Test Client Pod
     VAR    ${routehost}=    route-unsec82014.${BASE_DOMAIN}
@@ -131,7 +129,8 @@ HTTP Log Format
     ${logs}=    Get Router Access Logs
     Should Match Regexp    ${logs}    haproxy\\[[0-9]+\\]: "HEAD /path/second/index.html HTTP
 
-    Setup Router Config And Restart    ${CONFIG_LOG_FORMAT_2}
+    Drop In MicroShift Config Hot Reload    ${CONFIG_LOG_FORMAT_2}    10-router-${NAMESPACE}
+    Wait For Router Ready
     ${router_ip}=    Get Router Pod IP
     Wait Until Curl Succeeds From Pod
     ...    ${CLIENT_POD_NAME}    ${NAMESPACE}
@@ -141,7 +140,7 @@ HTTP Log Format
     Should Match Regexp    ${logs}
     ...    haproxy\\[[0-9]+\\]: [0-9\\.a-fA-F:]+:[0-9]+ [0-9\\.a-fA-F:]+:8080 /path/second/index.html 200
     [Teardown]    Run Keywords
-    ...    Remove Router Config And Restart
+    ...    Remove Router Config Live
     ...    AND    Cleanup Test Workloads
 
 

@@ -9,104 +9,85 @@ Library             ../../resources/journalctl.py
 
 Suite Setup         Setup
 Suite Teardown      Teardown
+Test Setup          Setup Test
+Test Teardown       Teardown Test
 
-Test Tags           restart    slow
+Test Tags           slow
 
 
 *** Variables ***
-${CSR_CONFIG}           ./assets/custom-certs/csr.conf.template
-${CSR_NOSAN_CONFIG}     ./assets/custom-certs/csr-no-san.conf.template
-${MASTER_IP}            1.1.1.1
-${TMPDIR}               ${EMPTY}
-${RHL_CA_PATH}          ${EMPTY}
+${CSR_CONFIG}                    ./assets/custom-certs/csr.conf.template
+${MASTER_IP}                     1.1.1.1
+${NAMED_CERTIFICATES_DROP_IN}    ${None}
+${NAMED_CERTIFICATES_ACTIVE}     ${False}
+${ADMIN_KUBECONFIG}              ${None}
+${CUSTOM_HOSTNAME}               ${None}
 
 
 *** Test Cases ***
 Test Missing File
-    [Documentation]    Missing certificate files should be ignored with a warning
-    [Setup]    Setup Test
+    [Documentation]    Startup ignores missing certificate files with a warning, unlike live validation.
+    [Tags]    restart
     ${cursor}=    Get Journal Cursor
-    VAR    ${CURSOR}=    ${cursor}    scope=SUITE
-    Configure Named Certificates    ${TMPDIR}/server.crt    ${TMPDIR}/server.key
-    Restart MicroShift
-    Pattern Should Appear In Log Output    ${CURSOR}    unparsable certificates are ignored
-    Setup Kubeconfig
+    Configure Named Certificates    startup=${True}
+    Pattern Should Appear In Log Output    ${cursor}    unparsable certificates are ignored
     MicroShift Is Live
 
 Test Expired Cert
-    [Documentation]    Expired certificate files should be accepted but fail secure connection
-    [Setup]    Setup Test
-    # Generate CSR Config
+    [Documentation]    Startup serves an expired certificate that TLS clients refuse; live validation rejects it.
+    [Tags]    restart
     Create Keys
     ${hostname}=    Generate Random HostName
     Create Cert    TestCN    ${hostname}    5.5.5.5    0
     Upload Certificates
-    Configure Named Certificates    ${TMPDIR}/server.crt    ${TMPDIR}/server.key
-    Restart MicroShift
-    Add Entry To Local Hosts    ${USHIFT_HOST}    ${hostname}
-    Setup Custom Kubeconfig    ${hostname}
+    Configure Named Certificates    startup=${True}
+    Use Named Certificate Kubeconfig    ${hostname}
     OC Should Fail To Connect With Expired Cert
-    [Teardown]    Remove Entry From Local Hosts    ${hostname}
 
 Test Local Cert
-    [Documentation]    localhost certs should be ignored with a warning
-    [Setup]    Setup Test
+    [Documentation]    Startup ignores reserved localhost certificates with a warning, unlike live validation.
+    [Tags]    restart
     ${cursor}=    Get Journal Cursor
-    VAR    ${CURSOR}=    ${cursor}    scope=SUITE
     Create Keys
     Create Cert    TestCN    localhost
     Upload Certificates
-    Configure Named Certificates    ${TMPDIR}/server.crt    ${TMPDIR}/server.key
-    Restart MicroShift
-    Pattern Should Appear In Log Output    ${CURSOR}    is not allowed - ignoring
-    Setup Kubeconfig
+    Configure Named Certificates    startup=${True}
+    Pattern Should Appear In Log Output    ${cursor}    is not allowed - ignoring
     MicroShift Is Live
 
 Test SAN Cert
-    [Documentation]    Create regular SNI certificate
-    [Setup]    Setup Test
+    [Documentation]    Serve a new SNI certificate after a live reload.
     Create Keys
     ${hostname}=    Generate Random HostName
     Create Cert    TestCN    ${hostname}
     Upload Certificates
-    Configure Named Certificates    ${TMPDIR}/server.crt    ${TMPDIR}/server.key    test
-    Restart MicroShift
-    Add Entry To Local Hosts    ${USHIFT_HOST}    ${hostname}
-    Setup Custom Kubeconfig    ${hostname}
+    Configure Named Certificates    test
+    Use Named Certificate Kubeconfig    ${hostname}
     OC Should Fail To Connect With Unknown CA
     MicroShift Is Live With Custom CA    ${TMPDIR}/ca.crt
-    [Teardown]    Remove Entry From Local Hosts    ${hostname}
 
 Test Wildcard Only Cert
-    [Documentation]    Create WildCard only certificate
-    [Setup]    Setup Test
+    [Documentation]    Serve a wildcard certificate after a live reload.
     Create Keys
     ${hostname}=    Generate Random HostName
     Create Cert    TestCN    *.api.com
     Upload Certificates
-    Configure Named Certificates    ${TMPDIR}/server.crt    ${TMPDIR}/server.key
-    Restart MicroShift
-    Add Entry To Local Hosts    ${USHIFT_HOST}    ${hostname}
-    Setup Custom Kubeconfig    TestCN
+    Configure Named Certificates
+    Use Named Certificate Kubeconfig    ${hostname}    TestCN
     Replace Server In Kubeconfig    ${hostname}
     OC Should Fail To Connect With Unknown CA
     MicroShift Is Live With Custom CA    ${TMPDIR}/ca.crt
-    [Teardown]    Remove Entry From Local Hosts    ${hostname}
 
 Test Wildcard With Names Cert
-    [Documentation]    Create WildCard certificate with additional config name
-    [Setup]    Setup Test
+    [Documentation]    Serve a wildcard certificate with an explicit SNI name after a live reload.
     Create Keys
     ${hostname}=    Generate Random HostName
     Create Cert    TestCN    *.api.com
     Upload Certificates
-    Configure Named Certificates    ${TMPDIR}/server.crt    ${TMPDIR}/server.key    ${hostname}
-    Restart MicroShift
-    Add Entry To Local Hosts    ${USHIFT_HOST}    ${hostname}
-    Setup Custom Kubeconfig    ${hostname}
+    Configure Named Certificates    ${hostname}
+    Use Named Certificate Kubeconfig    ${hostname}
     OC Should Fail To Connect With Unknown CA
     MicroShift Is Live With Custom CA    ${TMPDIR}/ca.crt
-    [Teardown]    Remove Entry From Local Hosts    ${hostname}
 
 
 *** Keywords ***
@@ -115,15 +96,36 @@ Setup
     Check Required Env Variables
     Login MicroShift Host
     Setup Kubeconfig
+    ${config}=    Show Config    effective
+    ${named}=    Evaluate    $config['apiServer'].get('namedCertificates') or []
+    VAR    ${ORIGINAL_NAMED_CERTIFICATES}=    ${named}    scope=SUITE
 
 Setup Test
-    [Documentation]    Test suite setup
+    [Documentation]    Create a private certificate directory for the test.
     ${tmp}=    Create Random Temp Directory
-    VAR    ${TMPDIR}=    ${tmp}    scope=GLOBAL
+    VAR    ${TMPDIR}=    ${tmp}    scope=TEST
+
+Teardown Test
+    [Documentation]    Restore the admin kubeconfig before polling for the test drop-in removal.
+    TRY
+        Reset Named Certificate Kubeconfig
+    FINALLY
+        TRY
+            IF    $NAMED_CERTIFICATES_ACTIVE
+                Remove MicroShift Config Drop In Live    ${NAMED_CERTIFICATES_DROP_IN}    apiServer.namedCertificates
+                MicroShift Is Ready
+            ELSE IF    $NAMED_CERTIFICATES_DROP_IN is not None
+                Remove Drop In MicroShift Config    ${NAMED_CERTIFICATES_DROP_IN}
+            END
+        FINALLY
+            IF    $CUSTOM_HOSTNAME is not None
+                Remove Entry From Local Hosts    ${CUSTOM_HOSTNAME}
+            END
+        END
+    END
 
 Teardown
     [Documentation]    Test suite teardown
-    Remove Drop In MicroShift Config    10-subjectAltNames
     Remove Kubeconfig
     Logout MicroShift Host
 
@@ -159,23 +161,44 @@ Upload Certificates
     Put Directory    ${TMPDIR}    ${TMPDIR}
 
 Configure Named Certificates
-    [Documentation]    Replace namedCertificates entries in the configuration file.
-    [Arguments]    ${cert_path}    ${key_path}    ${sni}=${EMPTY}
-
-    ${subject_alt_names}=    CATENATE    SEPARATOR=\n
-    ...    apiServer:
-    ...    \ \ subjectAltNames:
-    ...    \ \ -\ ${USHIFT_HOST}
-    ...    \ \ namedCertificates:
-    ...    \ \ - certPath:\ ${cert_path}
-    ...    \ \ \ \ keyPath:\ ${key_path}
-
-    IF    "${sni}"!="${EMPTY}"
-        ${subject_alt_names}=    CATENATE    SEPARATOR=\n    ${subject_alt_names}
-        ...    \ \ \ \ names:
-        ...    \ \ \ \ - ${sni}
+    [Documentation]    Add a test certificate without changing the existing SANs or other named certificates.
+    [Arguments]    ${sni}=${EMPTY}    ${startup}=${False}
+    ${names}=    Create List
+    IF    $sni
+        ${names}=    Create List    ${sni}
     END
-    Drop In MicroShift Config    ${subject_alt_names}    10-subjectAltNames
+    ${entry}=    Create Dictionary    certPath=${TMPDIR}/server.crt    keyPath=${TMPDIR}/server.key    names=${names}
+    ${named}=    Evaluate    json.dumps($ORIGINAL_NAMED_CERTIFICATES + [$entry])    modules=json
+    ${config}=    Set Variable    apiServer:\n\ \ namedCertificates: ${named}\n
+    ${suffix}=    Generate Random String    8    [LOWER][NUMBERS]
+    VAR    ${NAMED_CERTIFICATES_DROP_IN}=    99-test-named-cert-${suffix}    scope=TEST
+    IF    $startup
+        Drop In MicroShift Config    ${config}    ${NAMED_CERTIFICATES_DROP_IN}
+        Restart MicroShift
+    ELSE
+        Drop In MicroShift Config Hot Reload    ${config}    ${NAMED_CERTIFICATES_DROP_IN}    apiServer.namedCertificates
+    END
+    VAR    ${NAMED_CERTIFICATES_ACTIVE}=    ${True}    scope=TEST
+    IF    not $startup
+        MicroShift Is Ready
+    END
+
+Use Named Certificate Kubeconfig
+    [Documentation]    Use the generated kubeconfig for TLS checks without losing the original admin credentials.
+    [Arguments]    ${hostname}    ${kubeconfig_host}=${hostname}
+    VAR    ${CUSTOM_HOSTNAME}=    ${hostname}    scope=TEST
+    Add Entry To Local Hosts    ${USHIFT_HOST}    ${hostname}
+    VAR    ${ADMIN_KUBECONFIG}=    ${KUBECONFIG}    scope=TEST
+    Setup Custom Kubeconfig    ${kubeconfig_host}
+
+Reset Named Certificate Kubeconfig
+    [Documentation]    Reset the kubeconfig used by event polling and remove the temporary custom kubeconfig.
+    IF    $ADMIN_KUBECONFIG is None    RETURN
+    ${custom}=    Set Variable    ${KUBECONFIG}
+    VAR    ${KUBECONFIG}=    ${ADMIN_KUBECONFIG}    scope=SUITE
+    IF    $custom != $ADMIN_KUBECONFIG
+        Remove File    ${custom}
+    END
 
 Replace Server In Kubeconfig
     [Documentation]    replace the server part of kubeconfig

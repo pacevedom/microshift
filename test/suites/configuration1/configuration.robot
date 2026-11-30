@@ -23,10 +23,6 @@ ${DEBUG_LOG_LEVEL}                  SEPARATOR=\n
 ...                                 ---
 ...                                 debugging:
 ...                                 \ \ logLevel: debug
-${BAD_AUDIT_PROFILE}                SEPARATOR=\n
-...                                 apiServer:
-...                                 \ \ auditLog:
-...                                 \ \ \ \ profile: BAD_PROFILE
 ${AUDIT_PROFILE}                    SEPARATOR=\n
 ...                                 apiServer:
 ...                                 \ \ auditLog:
@@ -89,17 +85,26 @@ Debug Log Level Produces No Warning
 
 Known Audit Log Profile Produces No Warning
     [Documentation]    A recognized kube-apiserver audit log profile will not produce a message in logs
-    Setup Known Audit Log Profile
-    Pattern Should Not Appear In Log Output    ${CURSOR}    unknown audit profile \\\\"WriteRequestBodies\\\\"
+    ${cursor}=    Get Journal Cursor
+    Apply Audit Config    ${AUDIT_PROFILE}
+    Pattern Should Not Appear In Log Output    ${cursor}    unknown audit profile \\\\"WriteRequestBodies\\\\"
+    [Teardown]    Restore Audit Config
 
 Config Flags Are Logged in Audit Flags
     [Documentation]    Check that flags specified in the MicroShift audit config are passed to and logged by the
     ...    kube-apiserver. It is not essential that we test the kube-apiserver functionality as that is
     ...    already rigorously tested by upstream k8s and by OCP.
-    Setup Audit Flags
-    Pattern Should Appear In Log Output    ${CURSOR}    FLAG: --audit-log-maxsize=\"1000\"
-    Pattern Should Appear In Log Output    ${CURSOR}    FLAG: --audit-log-maxbackup=\"1000\"
-    Pattern Should Appear In Log Output    ${CURSOR}    FLAG: --audit-log-maxage=\"1000\"
+    ${cursor}=    Get Journal Cursor
+    ${baseline}=    Set Variable    ${audit_baseline}
+    ${value}=    Set Variable If
+    ...    ($baseline["maxFileSize"], $baseline["maxFiles"], $baseline["maxFileAge"]) == (1000, 1000, 1000)
+    ...    1001    1000
+    ${config}=    Evaluate    $AUDIT_FLAGS.replace("1000", $value)
+    Apply Audit Config    ${config}
+    Pattern Should Appear In Log Output    ${cursor}    FLAG: --audit-log-maxsize=\"${value}\"
+    Pattern Should Appear In Log Output    ${cursor}    FLAG: --audit-log-maxbackup=\"${value}\"
+    Pattern Should Appear In Log Output    ${cursor}    FLAG: --audit-log-maxage=\"${value}\"
+    [Teardown]    Restore Audit Config
 
 Deploy MicroShift With LVMS By Default
     [Documentation]    Verify that LVMS and CSI snapshotting are deployed when config fields are null.
@@ -107,6 +112,21 @@ Deploy MicroShift With LVMS By Default
     LVMS Is Deployed
     CSI Snapshot Controller Is Deployed
     CSI Volume Group Snapshot Support Is Enabled
+    [Teardown]    Remove Storage Drop In Config
+
+LVMS Startup Removes Legacy TopoLVM Resources When Migration Is Pending
+    [Documentation]    Simulate restoring data from before the cleanup and verify LVMS still deploys.
+    [Setup]    Deploy Storage Config    ${LVMS_DEFAULT}
+    Oc Create    configmap lvmd -n openshift-storage --from-literal=legacy=true
+    TRY
+        Oc Delete    configmap microshift-topolvm-legacy-cleanup -n kube-system --ignore-not-found
+        Restart MicroShift
+        ${legacy}=    Run With Kubeconfig    oc get -n openshift-storage configmap lvmd --ignore-not-found -o name
+        Should Be Empty    ${legacy}
+        LVMS Is Deployed
+    FINALLY
+        Oc Delete    configmap lvmd -n openshift-storage --ignore-not-found
+    END
     [Teardown]    Remove Storage Drop In Config
 
 Deploy MicroShift Without LVMS
@@ -156,12 +176,14 @@ Setup
     Login MicroShift Host
     Setup Kubeconfig    # for readiness checks
     Save Journal Cursor
+    Command Should Work    test ! -e /etc/microshift/config.d/10-audit.yaml
+    ${config}=    Show Config    effective
+    VAR    ${audit_baseline}=    ${config}[apiServer][auditLog]    scope=SUITE
 
 Teardown
     [Documentation]    Restart MicroShift to restore clean state after the last test
     ...    (per-test teardowns skip the restart), then clean up.
     Remove Drop In MicroShift Config    10-loglevel
-    Remove Drop In MicroShift Config    10-audit
     Remove Drop In MicroShift Config    10-storage
     Restart MicroShift
     Remove Kubeconfig
@@ -184,15 +206,28 @@ Setup With Debug Log Level
     Drop In MicroShift Config    ${DEBUG_LOG_LEVEL}    10-loglevel
     Restart MicroShift
 
-Setup Known Audit Log Profile
-    [Documentation]    Setup audit
-    Drop In MicroShift Config    ${AUDIT_PROFILE}    10-audit
-    Restart MicroShift
+Apply Audit Config
+    [Documentation]    Apply only when the test config differs from the original audit settings.
+    [Arguments]    ${config}
+    ${parsed}=    Yaml Parse    ${config}
+    VAR    ${audit}=    ${parsed}[apiServer][auditLog]
+    ${fields}=    Evaluate
+    ...    sorted("apiServer.auditLog." + key for key, value in ($audit.items() - $audit_baseline.items()))
+    IF    not $fields    RETURN
+    VAR    ${audit_drop_in}=    ${TRUE}    scope=TEST
+    Drop In MicroShift Config Hot Reload    ${config}    10-audit    @{fields}
+    VAR    @{audit_reload_fields}=    @{fields}    scope=TEST
 
-Setup Audit Flags
-    [Documentation]    Apply the audit config values set in ${AUDIT_FLAGS}
-    Drop In MicroShift Config    ${AUDIT_FLAGS}    10-audit
-    Restart MicroShift
+Restore Audit Config
+    [Documentation]    Restore applied settings, or just remove an attempted drop-in.
+    ${attempted}=    Get Variable Value    \${audit_drop_in}    ${FALSE}
+    IF    not $attempted    RETURN
+    ${fields}=    Get Variable Value    \${audit_reload_fields}    ${EMPTY}
+    IF    $fields
+        Remove MicroShift Config Drop In Live    10-audit    @{fields}
+    ELSE
+        Remove Drop In MicroShift Config    10-audit
+    END
 
 Deploy Storage Config
     [Documentation]    Applies a storage ${config} to the exist MicroShift config, pushes it to the MicroShift host,

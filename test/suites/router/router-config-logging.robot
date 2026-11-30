@@ -5,8 +5,6 @@ Documentation       Router access logging configuration tests (disruptive)
 
 Resource            ../../resources/common.resource
 Resource            ../../resources/oc.resource
-Resource            ../../resources/microshift-config.resource
-Resource            ../../resources/microshift-process.resource
 Resource            ../../resources/ostree-health.resource
 Resource            ../../resources/router.resource
 Variables           configs.py
@@ -14,7 +12,7 @@ Variables           configs.py
 Suite Setup         Setup Suite With Namespace
 Suite Teardown      Teardown Suite With Namespace
 
-Test Tags           restart    slow
+Test Tags           slow
 
 
 *** Variables ***
@@ -27,7 +25,8 @@ HTTP Capture Cookies Prefix Match
     ...    prefix in router logs across HTTP, edge, and reencrypt routes.
     ...    OCP-81996
 
-    Setup Router Config And Restart    ${CONFIG_COOKIE_PREFIX}
+    Drop In MicroShift Config Hot Reload    ${CONFIG_COOKIE_PREFIX}    10-router-${NAMESPACE}
+    Wait For Router Ready
 
     Deploy Web Server Signed
     Deploy Test Client Pod
@@ -40,7 +39,7 @@ HTTP Capture Cookies Prefix Match
     ${router_ip}=    Get Router Pod IP
     Curl All Cookie Routes And Verify Logs    ${routehost}    ${edge_host}    ${reen_host}    ${router_ip}
     [Teardown]    Run Keywords
-    ...    Remove Router Config And Restart
+    ...    Remove Router Config Live
     ...    AND    Cleanup Test Workloads
 
 HTTP Capture Cookies Exact Match And MaxLength
@@ -48,7 +47,8 @@ HTTP Capture Cookies Exact Match And MaxLength
     ...    and maxLength truncates cookie values in logs.
     ...    OCP-81997
 
-    Setup Router Config And Restart    ${CONFIG_COOKIE_EXACT_100}
+    Drop In MicroShift Config Hot Reload    ${CONFIG_COOKIE_EXACT_100}    10-router-${NAMESPACE}
+    Wait For Router Ready
     Deploy Web Server
     Deploy Test Client Pod
     VAR    ${routehost}=    route-unsec81997.${BASE_DOMAIN}
@@ -69,7 +69,8 @@ HTTP Capture Cookies Exact Match And MaxLength
     Wait For Router Logs To Contain    foo=bar
     Router Logs Should Not Contain    fooor=nobar
 
-    Setup Router Config And Restart    ${CONFIG_COOKIE_EXACT_10}
+    Drop In MicroShift Config Hot Reload    ${CONFIG_COOKIE_EXACT_10}    10-router-${NAMESPACE}
+    Wait For Router Ready
     ${router_ip}=    Get Router Pod IP
     Wait Until Curl With Cookie Succeeds From Pod
     ...    ${CLIENT_POD_NAME}
@@ -80,7 +81,7 @@ HTTP Capture Cookies Exact Match And MaxLength
     Wait For Router Logs To Contain    foo=bar89a
     Router Logs Should Not Contain    foo=bar89ab
     [Teardown]    Run Keywords
-    ...    Remove Router Config And Restart
+    ...    Remove Router Config Live
     ...    AND    Cleanup Test Workloads
 
 HTTP Capture Headers Request And Response
@@ -88,7 +89,8 @@ HTTP Capture Headers Request And Response
     ...    in router logs, including for edge and reencrypt routes.
     ...    OCP-82000
 
-    Setup Router Config And Restart    ${CONFIG_CAPTURE_HEADERS_120}
+    Drop In MicroShift Config Hot Reload    ${CONFIG_CAPTURE_HEADERS_120}    10-router-${NAMESPACE}
+    Wait For Router Ready
 
     Deploy Web Server Signed
     Deploy Test Client Pod
@@ -100,7 +102,7 @@ HTTP Capture Headers Request And Response
     Create OC Route And Admit    ${NAMESPACE}    reencrypt    route-reen    service-secure    --hostname=${reen_host}
     Verify Header Capture Config And Logs    ${routehost}    ${edge_host}    ${reen_host}
     [Teardown]    Run Keywords
-    ...    Remove Router Config And Restart
+    ...    Remove Router Config Live
     ...    AND    Cleanup Test Workloads
 
 HTTP Capture Headers MaxLength Adherence
@@ -108,7 +110,8 @@ HTTP Capture Headers MaxLength Adherence
     ...    OCP-82003
 
     VAR    ${routehost}=    route-unsec82003.${BASE_DOMAIN}
-    Setup Router Config And Restart    ${CONFIG_CAPTURE_HEADERS_MAXLEN}
+    Drop In MicroShift Config Hot Reload    ${CONFIG_CAPTURE_HEADERS_MAXLEN}    10-router-${NAMESPACE}
+    Wait For Router Ready
 
     Deploy Web Server
     Deploy Test Client Pod
@@ -124,7 +127,7 @@ HTTP Capture Headers MaxLength Adherence
     Should Contain    ${logs}    nginx
     Should Not Contain    ${logs}    nginx/
     [Teardown]    Run Keywords
-    ...    Remove Router Config And Restart
+    ...    Remove Router Config Live
     ...    AND    Cleanup Test Workloads
 
 Custom HTTP Error Pages
@@ -134,7 +137,8 @@ Custom HTTP Error Pages
 
     Create Configmap From Files    ${ROUTER_NS}    custom-82004-error-code-pages
     ...    --from-file=./assets/router/error-page-503.http    --from-file=./assets/router/error-page-404.http
-    Setup Router Config And Restart    ${CONFIG_ERROR_PAGES}
+    Drop In MicroShift Config Hot Reload    ${CONFIG_ERROR_PAGES}    10-router-${NAMESPACE}
+    Wait For Router Ready
 
     Deploy Web Server
     Deploy Test Client Pod
@@ -143,7 +147,7 @@ Custom HTTP Error Pages
     Create OC Route And Admit    ${NAMESPACE}    http    route-http    service-unsecure    --hostname=${routehost}
     Verify Custom Error Pages    ${routehost}    ${noexist_host}
     [Teardown]    Run Keywords
-    ...    Remove Router Config And Restart
+    ...    Remove Router Config Live
     ...    AND    Run With Kubeconfig    oc delete configmap custom-82004-error-code-pages -n ${ROUTER_NS} --ignore-not-found
     ...    AND    Cleanup Test Workloads
 

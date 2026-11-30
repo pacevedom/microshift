@@ -5,7 +5,6 @@ Documentation       Router infrastructure configuration tests (disruptive)
 
 Resource            ../../resources/common.resource
 Resource            ../../resources/oc.resource
-Resource            ../../resources/microshift-config.resource
 Resource            ../../resources/microshift-process.resource
 Resource            ../../resources/ostree-health.resource
 Resource            ../../resources/router.resource
@@ -15,7 +14,7 @@ Library             configs.py
 Suite Setup         Setup Suite With Namespace
 Suite Teardown      Teardown Suite With Namespace
 
-Test Tags           restart    slow
+Test Tags           slow
 
 
 *** Variables ***
@@ -42,7 +41,8 @@ Custom Listening IPs And Ports
 
     ${iface}    ${host_ip}=    Get First Host Interface And IP Via SSH
     ${config}=    Config Custom Listen    ${iface}    ${ALT_HTTP_PORT}    ${ALT_HTTPS_PORT}
-    Drop In MicroShift Config    ${config}    10-router
+    Drop In MicroShift Config Hot Reload    ${config}    10-router-${NAMESPACE}
+    Wait For Router Ready
 
     Wait Until Keyword Succeeds    90s    1s
     ...    Verify Router LB Endpoints    ${host_ip}    ${ALT_HTTP_PORT}    ${ALT_HTTPS_PORT}
@@ -69,13 +69,12 @@ Enable Disable Router
     Wait For Router Ready
     ${pid_before}=    MicroShift Process ID
     Should Not Be Empty    ${pid_before}
-    Drop In MicroShift Config    ${CONFIG_ROUTER_REMOVED}    10-router
+    Drop In MicroShift Config Hot Reload    ${CONFIG_ROUTER_REMOVED}    10-router-${NAMESPACE}    ingress.status
     Oc Wait    namespace/openshift-ingress    --for=delete --timeout=300s
 
     ${pid_removed}=    MicroShift Process ID
     Should Be Equal    ${pid_removed}    ${pid_before}
-    Drop In MicroShift Config    ${CONFIG_ROUTER_MANAGED}    10-router
-    Wait For Router Ready
+    Remove Router Config Live
     ${pid_managed}=    MicroShift Process ID
     Should Be Equal    ${pid_managed}    ${pid_before}
 
@@ -87,7 +86,7 @@ Enable Disable Router
     Should Be Equal As Strings    ${https_port}    443
     ${lb_ips}=    Get LB IPs
     Should Not Be Empty    ${lb_ips}
-    [Teardown]    Remove Router Config And Restart
+    [Teardown]    Remove Router Config Live
 
 Syslog Logging Destination
     [Documentation]    Verify logging to a syslog server delivers router access logs to the syslog pod,
@@ -99,9 +98,19 @@ Syslog Logging Destination
     Deploy Web Server
     Deploy Test Client Pod
     ${syslog_ip}=    Oc Get JsonPath    pod    ${NAMESPACE}    rsyslogd-pod    .status.podIP
-    Verify Syslog Logging    ${syslog_ip}
+    ${config1}=    Config Syslog    ${syslog_ip}
+    Drop In MicroShift Config Hot Reload    ${config1}    10-router-${NAMESPACE}
+    Wait For Router Ready
+    VAR    ${routehost}=    route-unsec82015.${BASE_DOMAIN}
+    Create OC Route And Admit    ${NAMESPACE}    http    route-http    service-unsecure    --hostname=${routehost}
+    Verify Syslog Haproxy Config    ${syslog_ip}    local1
+    Verify Syslog Log Delivery    ${routehost}
+    ${config2}=    Config Syslog    ${syslog_ip}    facility=local2
+    Drop In MicroShift Config Hot Reload    ${config2}    10-router-${NAMESPACE}
+    Wait For Router Ready
+    Verify Syslog Haproxy Config    ${syslog_ip}    local2
     [Teardown]    Run Keywords
-    ...    Remove Router Config And Restart
+    ...    Remove Router Config Live
     ...    AND    Cleanup Test Workloads
 
 Negative Logging Config Validation
@@ -115,22 +124,26 @@ Negative Logging Config Validation
     Show Invalid Drop In Config Should Fail With    ${LOGGING_INVALID_HEADER_MAXLENGTH}    maxLength must be at least 1
     Show Invalid Drop In Config Should Fail With    ${LOGGING_INVALID_STATUS}    invalid access logging status: Enable
 
-    ${gen_before}=    Get Router Deployment Generation
-    Drop In MicroShift Config    ${LOGGING_COOKIES_NO_STATUS}    10-router
-    Restart MicroShift
     Wait For Router Ready
+    ${gen_before}=    Get Router Deployment Generation
+    # Capturing cookies changes the effective config but must not roll out the router
+    # when logging is disabled. Wait for reconciliation before checking generation.
+    Drop In MicroShift Config Hot Reload
+    ...    ${LOGGING_COOKIES_NO_STATUS}
+    ...    10-router-${NAMESPACE}
+    ...    ingress.accessLogging.httpCaptureCookies
     ${gen_after}=    Get Router Deployment Generation
     Should Be Equal As Strings    ${gen_before}    ${gen_after}
     ${haproxy}=    Read Haproxy Config
     Should Not Contain    ${haproxy}    capture cookie foo len 100
-    [Teardown]    Remove Router Config And Restart
+    [Teardown]    Remove Router Config Live
 
 
 *** Keywords ***
 Restore Router Listening Configuration
     [Documentation]    Remove the test override and wait for the original router endpoints to return live.
     IF    not $LISTEN_BASELINE    RETURN
-    Remove Drop In MicroShift Config    10-router
+    Remove Router Config Live
     Wait Until Keyword Succeeds    90s    1s    Verify Router LB Endpoints    @{LISTEN_BASELINE}
 
 Verify Router LB Endpoints
@@ -158,19 +171,6 @@ Curl Four Routes Via Custom Ports
     Wait Until HTTPS Curl Succeeds From Pod
     ...    ${CLIENT_POD_NAME}    ${NAMESPACE}
     ...    https://${REEN_HOST}:${ALT_HTTPS_PORT}    ${REEN_HOST}:${ALT_HTTPS_PORT}:${host_ip}
-
-Verify Syslog Logging
-    [Documentation]    Apply syslog config and verify log delivery, then verify facility change.
-    [Arguments]    ${syslog_ip}
-    ${config1}=    Config Syslog    ${syslog_ip}
-    Setup Router Config And Restart    ${config1}
-    VAR    ${routehost}=    route-unsec82015.${BASE_DOMAIN}
-    Create OC Route And Admit    ${NAMESPACE}    http    route-http    service-unsecure    --hostname=${routehost}
-    Verify Syslog Haproxy Config    ${syslog_ip}    local1
-    Verify Syslog Log Delivery    ${routehost}
-    ${config2}=    Config Syslog    ${syslog_ip}    facility=local2
-    Setup Router Config And Restart    ${config2}
-    Verify Syslog Haproxy Config    ${syslog_ip}    local2
 
 Verify Syslog Haproxy Config
     [Documentation]    Verify the syslog server address and facility in haproxy global config.

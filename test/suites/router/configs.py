@@ -11,13 +11,6 @@ ingress:
   status: Removed
 """
 
-OWNERSHIP_ALLOW = """
-ingress:
-  status: Managed
-  routeAdmissionPolicy:
-    namespaceOwnership: InterNamespaceAllowed
-"""
-
 OWNERSHIP_STRICT = """
 ingress:
   status: Managed
@@ -187,11 +180,6 @@ ingress:
   status: Removed
 """
 
-CONFIG_ROUTER_MANAGED = """
-ingress:
-  status: Managed
-"""
-
 
 def config_custom_listen(iface, http_port, https_port):
     return f"""
@@ -324,12 +312,6 @@ ingress:
     wildcardPolicy: "WildcardsAllowed\"
 """
 
-CONFIG_WILDCARD_DISALLOWED = """
-ingress:
-  routeAdmissionPolicy:
-    wildcardPolicy: "WildcardsDisallowed\"
-"""
-
 CONFIG_LOG_FORMAT_1 = """
 ingress:
   accessLogging:
@@ -353,13 +335,6 @@ ingress:
   tlsSecurityProfile:
     old: {}
     type: Old
-"""
-
-CONFIG_INTERMEDIATE_TLS = """
-ingress:
-  tlsSecurityProfile:
-    intermediate: {}
-    type: Intermediate
 """
 
 CONFIG_MODERN_TLS = """

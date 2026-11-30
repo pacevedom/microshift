@@ -4,28 +4,26 @@ Documentation       Tests for custom DNS configuration (dns.configFile)
 Resource            ../../resources/common.resource
 Resource            ../../resources/oc.resource
 Resource            ../../resources/microshift-config.resource
-Resource            ../../resources/microshift-process.resource
-Resource            ../../resources/microshift-network.resource
+Resource            ../../resources/microshift-host.resource
 Resource            ../../resources/dns.resource
 Resource            ../../resources/hosts.resource
 Library             ../../resources/journalctl.py
 
 Suite Setup         Setup Suite With Namespace
-Suite Teardown      Teardown DNS Suite
+Suite Teardown      Teardown Suite With Namespace
 
 Test Tags           slow
 
 
 *** Variables ***
 ${FAKE_LISTEN_IP}           99.99.99.98
-${CUSTOM_COREFILE_PATH}     /etc/microshift/dns/Corefile
+${CUSTOM_COREFILE_PATH}     ${EMPTY}
 ${COREFILE_TEMPLATE}        ./assets/dns/Corefile.template
 ${HOSTNAME}                 ${EMPTY}
 
-${CUSTOM_DNS_CONFIG}        SEPARATOR=\n
-...                         ---
-...                         dns:
-...                         \ \ configFile: /etc/microshift/dns/Corefile
+${DNS_DROPIN_ATTEMPTED}     ${FALSE}
+${DNS_DROPIN_APPLIED}       ${FALSE}
+${FAKE_IP_ADDED}            ${FALSE}
 
 
 *** Test Cases ***
@@ -100,15 +98,19 @@ Build Custom Corefile
 
 Setup Custom Corefile With Hosts Entry
     [Documentation]    Create a custom Corefile with a fake hostname entry,
-    ...    upload it, configure MicroShift to use it, and restart.
-    ${HOSTNAME}=    Generate Random HostName
-    VAR    ${HOSTNAME}=    ${HOSTNAME}    scope=SUITE
+    ...    upload it, and switch MicroShift to it through config reload.
+    ${hostname}=    Generate Random HostName
+    VAR    ${HOSTNAME}=    ${hostname}    scope=TEST
+    VAR    ${CUSTOM_COREFILE_PATH}=    /etc/microshift/dns/Corefile-${HOSTNAME}    scope=TEST
     Add Fake IP To NIC    ${FAKE_LISTEN_IP}
+    VAR    ${FAKE_IP_ADDED}=    ${TRUE}    scope=TEST
     ${corefile}=    Build Custom Corefile    ${HOSTNAME}    ${FAKE_LISTEN_IP}
     Create Remote Dir For Path    ${CUSTOM_COREFILE_PATH}
     Upload String To File    ${corefile}    ${CUSTOM_COREFILE_PATH}
-    Drop In MicroShift Config    ${CUSTOM_DNS_CONFIG}    20-dns-custom
-    Restart MicroShift
+    ${config}=    Catenate    SEPARATOR=\n    dns:    \ \ configFile: ${CUSTOM_COREFILE_PATH}
+    VAR    ${DNS_DROPIN_ATTEMPTED}=    ${TRUE}    scope=TEST
+    Drop In MicroShift Config Hot Reload    ${config}    20-dns-custom-${HOSTNAME}    dns.configFile
+    VAR    ${DNS_DROPIN_APPLIED}=    ${TRUE}    scope=TEST
 
 Update Corefile With New Host
     [Documentation]    Add a new hosts entry to the custom Corefile without
@@ -131,22 +133,28 @@ ConfigMap Should Contain Hostname
     ...    configmap    openshift-dns    dns-default    .data.Corefile
     Should Contain    ${corefile_data}    ${hostname}
 
-Teardown DNS Suite
-    [Documentation]    Restart MicroShift to restore clean state after the last test
-    ...    (per-test teardowns skip the restart), then tear down namespace.
-    Restart MicroShift
-    Teardown Suite With Namespace
-
 Teardown Custom Corefile
-    [Documentation]    Remove custom Corefile, drop-in config, and fake IP without restarting.
-    ...    The next test's setup will restart MicroShift.
+    [Documentation]    Restore the DNS config before removing the watched Corefile and fake IP.
     Run Keywords
-    ...    Remove Drop In MicroShift Config    20-dns-custom
+    ...    Restore DNS Config
     ...    AND    Remove Custom Corefile
-    ...    AND    Remove Fake IP From NIC    ${FAKE_LISTEN_IP}
+    ...    AND    Remove Fake IP If Added
+
+Restore DNS Config
+    [Documentation]    Remove the test drop-in and wait for the previous DNS config to be applied.
+    IF    ${DNS_DROPIN_APPLIED}
+        Remove MicroShift Config Drop In Live    20-dns-custom-${HOSTNAME}    dns.configFile
+    ELSE IF    ${DNS_DROPIN_ATTEMPTED}
+        Remove Drop In MicroShift Config    20-dns-custom-${HOSTNAME}
+    END
+
+Remove Fake IP If Added
+    [Documentation]    Remove the fake IP only if this test added it.
+    IF    ${FAKE_IP_ADDED}    Remove Fake IP From NIC    ${FAKE_LISTEN_IP}
 
 Remove Custom Corefile
     [Documentation]    Remove the custom Corefile from the host
+    IF    not $CUSTOM_COREFILE_PATH    RETURN
     ${stdout}    ${stderr}    ${rc}=    Execute Command
     ...    rm -f ${CUSTOM_COREFILE_PATH} ${CUSTOM_COREFILE_PATH}.tmp
     ...    sudo=True    return_rc=True    return_stdout=True    return_stderr=True

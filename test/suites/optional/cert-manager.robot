@@ -48,6 +48,10 @@ ${HOSTSFILE_ENABLED}                SEPARATOR=\n
 ...                                 dns:
 ...                                 \ \ hosts:
 ...                                 \ \ \ \ status: Enabled
+${DNS_NAME}                         ${EMPTY}
+${ACME_HOSTS_FILE}                  ${EMPTY}
+${ACME_DNS_DROP_IN}                 ${EMPTY}
+${ACME_DNS_RELOADED}                ${False}
 
 ${TRUST_MANAGER_BUNDLE_NAME}        test-trust-bundle
 ${TRUST_MANAGER_NS}                 cert-manager
@@ -480,21 +484,30 @@ Router Should Resolve Hostname
     Should Contain    ${fuse_device}    Name:    ${hostname}
 
 Setup DNS For Test
-    [Documentation]    Setup DNS using CoreDNS hosts feature
+    [Documentation]    Add the host entry and enable CoreDNS hosts support live when needed.
     [Arguments]    ${ip_address}    ${dns_name}
-
-    Add Entry To Hosts    ${ip_address}    ${dns_name}    /etc/hosts
-    Drop In MicroShift Config    ${HOSTSFILE_ENABLED}    20-dns
-    Restart MicroShift
-    Wait For MicroShift Healthcheck Success
+    ${config}=    Show Config    effective
+    VAR    ${ACME_HOSTS_FILE}=    ${config}[dns][hosts][file]    scope=TEST
+    Add Entry To Hosts    ${ip_address}    ${dns_name}    ${ACME_HOSTS_FILE}
+    IF    $config["dns"]["hosts"]["status"] != "Enabled"
+        VAR    ${ACME_DNS_DROP_IN}=    99-${NAMESPACE}-acme-dns    scope=TEST
+        Drop In MicroShift Config Hot Reload    ${HOSTSFILE_ENABLED}    ${ACME_DNS_DROP_IN}    dns.hosts.status
+        VAR    ${ACME_DNS_RELOADED}=    ${True}    scope=TEST
+    END
+    Resolve Host From Pod    ${dns_name}
 
 Cleanup DNS For Test
-    [Documentation]    Cleanup DNS configuration
+    [Documentation]    Remove the host entry and restore the original CoreDNS hosts status.
     [Arguments]    ${dns_name}
-
-    Remove Entry From Hosts    ${dns_name}
-    Remove Drop In MicroShift Config    20-dns
-    Restart MicroShift
+    TRY
+        IF    $ACME_HOSTS_FILE    Remove Entry From Hosts    ${dns_name}    ${ACME_HOSTS_FILE}
+    FINALLY
+        IF    $ACME_DNS_RELOADED
+            Remove MicroShift Config Drop In Live    ${ACME_DNS_DROP_IN}    dns.hosts.status
+        ELSE IF    $ACME_DNS_DROP_IN
+            Remove Drop In MicroShift Config    ${ACME_DNS_DROP_IN}
+        END
+    END
 
 Enable Trust Manager
     [Documentation]    Deploy trust-manager by applying the TrustManager CR directly.

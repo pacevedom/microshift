@@ -10,7 +10,6 @@ Resource            oc.resource
 Resource            common.resource
 Resource            kubeconfig.resource
 Resource            microshift-config.resource
-Resource            microshift-process.resource
 
 
 *** Variables ***
@@ -21,6 +20,7 @@ ${INGRESS_HTTP}                 ./assets/router/microshift-ingress-http.yaml
 ${INGRESS_DESTCA}               ./assets/router/microshift-ingress-destca.yaml
 ${RSYSLOGD_POD}                 ./assets/router/rsyslogd-pod.yaml
 ${ROUTER_NS}                    openshift-ingress
+${ROUTER_POD_SELECTOR}         ingresscontroller.operator.openshift.io/deployment-ingresscontroller=default
 ${CLIENT_POD_NAME}              hello-pod
 ${CLIENT_POD_LABEL}             app\=hello-pod
 ${WEB_SERVER_LABEL}             name\=web-server-deploy
@@ -249,8 +249,7 @@ Curl Without Cert Should Return SSL Error
 
 Get Router Pod Name
     [Documentation]    Get the name of the router-default pod.
-    ${name}=    Run With Kubeconfig
-    ...    oc get pod -l ingresscontroller.operator.openshift.io/deployment-ingresscontroller=default -n ${ROUTER_NS} -o jsonpath='{.items[0].metadata.name}'
+    ${name}=    Get Router Pod JsonPath    .metadata.name
     RETURN    ${name}
 
 Get Router Pod IP
@@ -262,10 +261,21 @@ Get Router Pod IP
 Router Pod Env Should Have Value
     [Documentation]    Check an env var value in the router pod.
     [Arguments]    ${env_name}    ${expected_value}
-    ${actual}=    Oc Get JsonPath
-    ...    pod    ${ROUTER_NS}    ${EMPTY}
-    ...    .items[*].spec.containers[*].env[?(@.name=="${env_name}")].value
+    ${actual}=    Get Router Pod Env    ${env_name}
     Should Be Equal As Strings    ${actual}    ${expected_value}
+
+Get Router Pod Env
+    [Documentation]    Get an environment variable from the current router pod.
+    [Arguments]    ${env_name}
+    ${value}=    Get Router Pod JsonPath    .spec.containers[*].env[?(@.name=="${env_name}")].value
+    RETURN    ${value}
+
+Get Router Pod JsonPath
+    [Documentation]    Read a JSONPath from the running router pod.
+    [Arguments]    ${jsonpath}
+    ${selector}=    Set Variable    -l ${ROUTER_POD_SELECTOR} --field-selector=status.phase=Running
+    ${value}=    Oc Get JsonPath    pod    ${ROUTER_NS}    ${selector}    .items[0]${jsonpath}
+    RETURN    ${value}
 
 Read Haproxy Config
     [Documentation]    Read haproxy.config from the router pod.
@@ -292,22 +302,14 @@ Router Logs Should Contain
     Should Contain    ${logs}    ${pattern}
 
 Wait For Router Ready
-    [Documentation]    Wait for the default router deployment to be available.
+    [Documentation]    Wait for the latest router deployment rollout, not an older Available condition.
     Oc Wait    namespace/openshift-ingress    --for jsonpath='{.status.phase}=Active' --timeout=5m
-    Named Deployment Should Be Available    router-default    ${ROUTER_NS}    5m
+    Named Deployment Rollout Should Be Complete    router-default    ${ROUTER_NS}    5m
 
-Setup Router Config And Restart
-    [Documentation]    Apply drop-in config and restart MicroShift, then wait for router ready.
-    [Arguments]    ${config_content}
-    Drop In MicroShift Config    ${config_content}    10-router
-    Restart MicroShift
-    Wait For Router Ready
-
-Remove Router Config And Restart
-    [Documentation]    Remove the drop-in config and restart MicroShift, then wait for router ready.
-    Remove Drop In MicroShift Config    10-router
-    Restart MicroShift
-    Wait For Router Ready
+Remove Router Config Live
+    [Documentation]    Remove the suite's ingress override and wait for the baseline router if it reverted.
+    ${event}    ${_}=    Remove MicroShift Config Drop In Live    10-router-${NAMESPACE}
+    IF    $event is not None    Wait For Router Ready
 
 Cleanup Stale Web Server Pods
     [Documentation]    Delete any leftover web-server-deploy resources from a prior test and wait for
@@ -449,15 +451,18 @@ Get First Host Interface And IP Via SSH
     RETURN    ${iface}    ${ip}
 
 Show Invalid Drop In Config Should Fail With
-    [Documentation]    Write an invalid drop-in config, run show-config, verify it fails with expected message, then remove the drop-in.
+    [Documentation]    Verify an invalid drop-in is rejected live and fails show-config with the expected error.
     [Arguments]    ${config_content}    ${expected_error}
-    Drop In MicroShift Config    ${config_content}    10-router-invalid
-    ${stdout}    ${stderr}    ${rc}=    SSHLibrary.Execute Command
-    ...    microshift show-config --mode effective
-    ...    sudo=True    return_rc=True    return_stderr=True    return_stdout=True
-    Remove Drop In MicroShift Config    10-router-invalid
-    Should Not Be Equal As Integers    ${rc}    0
-    Should Contain    ${stderr}${stdout}    ${expected_error}
+    TRY
+        Drop In MicroShift Config Hot Reload    ${config_content}    10-router-invalid    outcome=Rejected
+        ${stdout}    ${stderr}    ${rc}=    SSHLibrary.Execute Command
+        ...    microshift show-config --mode effective
+        ...    sudo=True    return_rc=True    return_stderr=True    return_stdout=True
+        Should Not Be Equal As Integers    ${rc}    0
+        Should Contain    ${stderr}${stdout}    ${expected_error}
+    FINALLY
+        Remove Drop In MicroShift Config    10-router-invalid
+    END
 
 Privileged Namespace
     [Documentation]    Grant privileged SCC to the default service account in a namespace.
