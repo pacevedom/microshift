@@ -130,8 +130,10 @@ func (s *KubeAPIServer) PrepareRun(_ context.Context, cfg *config.Config) (servi
 	}, nil
 }
 
-func (s *KubeAPIServer) Name() string           { return "kube-apiserver" }
-func (s *KubeAPIServer) Dependencies() []string { return []string{"etcd", "network-configuration"} }
+func (s *KubeAPIServer) Name() string { return "kube-apiserver" }
+func (s *KubeAPIServer) Dependencies() []string {
+	return []string{"etcd", "network-configuration", "api-server-credentials"}
+}
 
 func (s *KubeAPIServer) configure(ctx context.Context) error {
 	certsDir := cryptomaterial.CertsDirectory(config.DataDir)

@@ -8,6 +8,7 @@ import (
 
 	"github.com/openshift/microshift/pkg/config"
 	"golang.org/x/sync/errgroup"
+	"k8s.io/klog/v2"
 )
 
 const restartTimeout = time.Minute
@@ -37,9 +38,11 @@ func restartFailure(err error, stage, recovery string) *RestartError {
 // RestartServices prepares all named services before stopping any of them. It
 // stops the explicit set in reverse dependency order, then starts ready
 // branches concurrently using candidate. It does not select dependents that
-// were not named. On failure it attempts to restore previous unless the caller
-// canceled the request. A failed restoration blocks further reload restarts
-// because previous may no longer describe the running configuration.
+// were not named. At most one target can prepare a transaction. If the
+// candidate may have activated a transaction, its teardown and recovery
+// continue even if the request was canceled. A failed restoration blocks
+// further reload restarts because previous may no longer describe the running
+// configuration.
 func (m *ServiceManager) RestartServices(ctx context.Context, previous, candidate *config.Config, names ...string) error {
 	if len(names) == 0 {
 		return nil
@@ -62,12 +65,16 @@ func (m *ServiceManager) RestartServices(ctx context.Context, previous, candidat
 	}
 	attempt, cancel := context.WithTimeout(ctx, restartTimeout)
 	defer cancel()
-	prepared, err := prepareRestarts(attempt, targets, candidate)
-	if err != nil {
-		return restartFailure(err, "prepare", "unchanged")
+	prepared, transaction, err := prepareRestarts(attempt, targets, previous, candidate)
+	if err == nil {
+		err = attempt.Err()
 	}
-	if err := attempt.Err(); err != nil {
-		return restartFailure(err, "prepare", "unchanged")
+	if err != nil {
+		failure := restartFailure(err, "prepare", "unchanged")
+		if discardErr := transaction.discard(); discardErr != nil {
+			return m.failRestartRestore(failure, discardErr)
+		}
+		return failure
 	}
 
 	stage := "stop"
@@ -75,31 +82,73 @@ func (m *ServiceManager) RestartServices(ctx context.Context, previous, candidat
 		stage = "start"
 		err = m.startRestarts(attempt, prepared)
 	}
+	if transaction.runner != nil && err == nil {
+		stage = "commit"
+		if err = attempt.Err(); err == nil {
+			err = transaction.runner.Commit()
+		}
+		if err != nil {
+			err = &RestartError{
+				Stage:   stage,
+				Service: transaction.service,
+				Err:     fmt.Errorf("commit service %q: %w", transaction.service, err),
+			}
+		}
+	}
 	if err == nil {
+		if closeErr := transaction.close(); closeErr != nil {
+			// The candidate is already committed; reporting a failed apply
+			// would leave the caller using the wrong configuration.
+			klog.ErrorS(closeErr, "Failed to release committed restart transaction")
+		}
 		return nil
 	}
 	failure := restartFailure(err, stage, "unknown")
-	if ctx.Err() != nil {
+	restoreFrom := ctx
+	candidateMayHaveActivated := transaction.runner != nil && stage != "stop"
+	if candidateMayHaveActivated {
+		restoreFrom = context.WithoutCancel(ctx)
+	} else if discardErr := transaction.discard(); discardErr != nil {
+		// No candidate was started. Drop the prepared plan even if the
+		// caller canceled the initial stop.
+		return m.failRestartRestore(failure, discardErr)
+	}
+	if restoreFrom.Err() != nil {
 		return failure
 	}
 
-	restore, cancelRestore := context.WithTimeout(ctx, restartTimeout)
+	restore, cancelRestore := context.WithTimeout(restoreFrom, restartTimeout)
 	defer cancelRestore()
-	prepared, restoreErr := prepareRestarts(restore, targets, previous)
-	if restoreErr == nil {
+	if candidateMayHaveActivated {
+		// Stop and join all candidates before restoring any of the resources
+		// they might still use. If that fails, leave recovery to startup.
+		if stopErr := m.stopServices(restore, names); stopErr != nil {
+			return m.failRestartRestore(failure, errors.Join(stopErr, transaction.close()))
+		}
+		if discardErr := transaction.discard(); discardErr != nil {
+			return m.failRestartRestore(failure, discardErr)
+		}
+	}
+
+	prepared, _, restoreErr := prepareRestarts(restore, targets, nil, previous)
+	if restoreErr == nil && !candidateMayHaveActivated {
 		restoreErr = m.stopServices(restore, names)
 	}
 	if restoreErr == nil {
 		restoreErr = m.startRestarts(restore, prepared)
 	}
 	if restoreErr != nil {
-		m.restartErr = restoreErr
-		failure.Recovery = "restore-failed"
-		failure.Err = errors.Join(failure.Err, fmt.Errorf("restore previous configuration (requires MicroShift restart): %w", restoreErr))
-		return failure
+		return m.failRestartRestore(failure, restoreErr)
 	}
 	failure.Recovery = "restored"
 	failure.Err = fmt.Errorf("previous configuration restored: %w", failure.Err)
+	return failure
+}
+
+func (m *ServiceManager) failRestartRestore(failure *RestartError, err error) *RestartError {
+	m.restartErr = err
+	failure.Recovery = "restore-failed"
+	failure.Err = errors.Join(failure.Err, fmt.Errorf("restore previous configuration (requires MicroShift restart): %w", err))
 	return failure
 }
 
@@ -146,15 +195,63 @@ type preparedRestart struct {
 	ready   chan struct{}
 }
 
-func prepareRestarts(ctx context.Context, targets []Service, cfg *config.Config) (map[string]preparedRestart, error) {
+type restartTransaction struct {
+	service string
+	runner  TransactionalRunner
+}
+
+func (t restartTransaction) close() error {
+	if t.runner != nil {
+		if err := t.runner.Close(); err != nil {
+			return fmt.Errorf("close transaction for service %q: %w", t.service, err)
+		}
+	}
+	return nil
+}
+
+func (t restartTransaction) discard() error {
+	if t.runner == nil {
+		return nil
+	}
+	err := t.runner.Rollback()
+	if err != nil {
+		err = fmt.Errorf("roll back service %q: %w", t.service, err)
+	}
+	return errors.Join(err, t.close())
+}
+
+// A nil previous config selects ordinary preparation for restoration.
+func prepareRestarts(ctx context.Context, targets []Service, previous, cfg *config.Config) (map[string]preparedRestart, restartTransaction, error) {
+	var transaction restartTransaction
+	var preparer RestartPreparer
+	if previous != nil {
+		for _, service := range targets {
+			if restart, ok := service.(RestartPreparer); ok {
+				if preparer != nil {
+					return nil, restartTransaction{}, fmt.Errorf("cannot restart multiple transactional services: %q and %q", transaction.service, service.Name())
+				}
+				preparer, transaction.service = restart, service.Name()
+			}
+		}
+	}
 	prepared := make(map[string]preparedRestart, len(targets))
 	for _, service := range targets {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, transaction, err
 		}
-		runner, err := service.PrepareRun(ctx, cfg)
+		var runner Runner
+		var err error
+		if preparer != nil && service.Name() == transaction.service {
+			transaction.runner, err = preparer.PrepareRestart(ctx, previous, cfg)
+			runner = transaction.runner
+			if err == nil && runner == nil {
+				err = errors.New("restart preparation returned no transaction")
+			}
+		} else {
+			runner, err = service.PrepareRun(ctx, cfg)
+		}
 		if err != nil {
-			return nil, &RestartError{
+			return nil, transaction, &RestartError{
 				Stage:   "prepare",
 				Service: service.Name(),
 				Err:     fmt.Errorf("prepare service %q: %w", service.Name(), err),
@@ -162,7 +259,7 @@ func prepareRestarts(ctx context.Context, targets []Service, cfg *config.Config)
 		}
 		prepared[service.Name()] = preparedRestart{service, runner, make(chan struct{})}
 	}
-	return prepared, nil
+	return prepared, transaction, nil
 }
 
 func (m *ServiceManager) startRestarts(ctx context.Context, prepared map[string]preparedRestart) error {

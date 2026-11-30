@@ -26,7 +26,7 @@ func TestCertificateStartupLockWaitsForOperation(t *testing.T) {
 			released := make(chan error, 1)
 			timer := time.AfterFunc(50*time.Millisecond, func() { released <- operation.Close() })
 			defer timer.Stop()
-			startup, err := waitForCertificateStartupLock(path, 5*time.Second)
+			startup, err := waitForCertificateStartupLock(t.Context(), path, 5*time.Second)
 			require.NoError(t, err)
 			defer func() { _ = startup.Close() }()
 			require.NoError(t, <-released)
@@ -45,14 +45,14 @@ func TestCertificateStartupLockTimeout(t *testing.T) {
 	operation, err := certificates.Lock(path, true)
 	require.NoError(t, err)
 	defer func() { _ = operation.Close() }()
-	startup, err := waitForCertificateStartupLock(path, 20*time.Millisecond)
+	startup, err := waitForCertificateStartupLock(t.Context(), path, 20*time.Millisecond)
 	require.Nil(t, startup)
 	require.ErrorIs(t, err, certificates.ErrBusy)
 	require.ErrorContains(t, err, "timed out after 20ms")
 	_, err = certificates.Lock(path, true)
 	require.ErrorIs(t, err, certificates.ErrBusy, "timeout must not release the other operation's lock")
 	require.NoError(t, operation.Close())
-	startup, err = waitForCertificateStartupLock(path, time.Second)
+	startup, err = waitForCertificateStartupLock(t.Context(), path, time.Second)
 	require.NoError(t, err)
 	require.NoError(t, startup.Close())
 }
@@ -60,7 +60,7 @@ func TestCertificateStartupLockTimeout(t *testing.T) {
 func TestCertificateStartupLockRejectsInvalidPath(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "not-a-directory")
 	require.NoError(t, os.WriteFile(path, nil, 0600))
-	startup, err := waitForCertificateStartupLock(filepath.Join(path, "lock"), time.Second)
+	startup, err := waitForCertificateStartupLock(t.Context(), filepath.Join(path, "lock"), time.Second)
 	require.Nil(t, startup)
 	require.ErrorContains(t, err, "cannot create certificate lock directory")
 	require.NotErrorIs(t, err, certificates.ErrBusy)
@@ -258,7 +258,7 @@ func TestPrepareCertificateAccessRefusesConcurrentWriter(t *testing.T) {
 
 func TestAdministratorKubeconfigCannotEscapeStaging(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "stage", "resources", "kubeadmin")
-	for _, name := range []string{"", ".", "..", "../outside", "/outside", "a/../../outside"} {
+	for _, name := range []string{"", ".", "..", "kubeconfig", "../outside", "/outside", "a/../../outside"} {
 		path, err := adminKubeconfigPath(root, name)
 		require.Error(t, err)
 		require.Empty(t, path)

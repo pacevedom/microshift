@@ -9,9 +9,14 @@ import (
 	"slices"
 
 	"github.com/openshift/microshift/pkg/config"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/klog/v2"
 )
+
+// ErrPendingCertificateRenewal rejects a change that would invalidate a
+// manually staged certificate renewal.
+var ErrPendingCertificateRenewal = errors.New("an existing pending certificate renewal would be invalidated; activate it or update the staged renewal first")
 
 // RestartFunc applies a restart plan to the named direct targets. It must
 // validate all names before stopping anything and return nil only once the
@@ -115,6 +120,14 @@ func (r *reloader) reload(ctx context.Context) {
 		r.events.publish(ctx, reloadID, "Detected", plan)
 	}
 	if err := r.restart(ctx, r.applied, candidate, plan.services...); err != nil {
+		if errors.Is(err, ErrPendingCertificateRenewal) {
+			detail := ErrPendingCertificateRenewal.Error()
+			klog.InfoS("MicroShift config reload rejected: "+detail, "fields", plan.fields)
+			if r.events != nil && ctx.Err() == nil {
+				r.events.publishEvent(ctx, reloadID, "Rejected", corev1.EventTypeWarning, "Configuration reload rejected: "+detail)
+			}
+			return
+		}
 		klog.ErrorS(err, "MicroShift config reload failed", "fields", plan.fields, "services", plan.services)
 		if r.events != nil && ctx.Err() == nil {
 			r.events.publishFailure(ctx, reloadID, plan, err)

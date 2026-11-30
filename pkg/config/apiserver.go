@@ -13,7 +13,7 @@ import (
 
 type ApiServer struct {
 	// SubjectAltNames added to API server certs
-	SubjectAltNames []string `json:"subjectAltNames"`
+	SubjectAltNames []string `json:"subjectAltNames" restart:"api-server-credentials,kube-apiserver"`
 	// Kube apiserver advertise address to work around the certificates issue
 	// when requiring external access using the node IP. This will turn into
 	// the IP configured in the endpoint slice for kubernetes service. Must be
@@ -21,7 +21,7 @@ type ApiServer struct {
 	// address.
 	AdvertiseAddress string `json:"advertiseAddress,omitempty"`
 	// List of custom certificates used to secure requests to specific host names
-	NamedCertificates []NamedCertificateEntry `json:"namedCertificates"`
+	NamedCertificates []NamedCertificateEntry `json:"namedCertificates" restart:"api-server-credentials,kube-apiserver"`
 	// Determines if kube-apiserver controller should configure the
 	// AdvertiseAddress in the loopback interface. Automatically computed.
 	SkipInterface bool `json:"-"`

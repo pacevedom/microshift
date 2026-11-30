@@ -81,7 +81,7 @@ func TestCertificateRotationRestartPolicy(t *testing.T) {
 		t.Run(map[bool]string{true: "enabled", false: "disabled"}[forceRestart], func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			watchCertificateRotation(ctx, cancel, time.Now().Add(-time.Second), forceRestart)
+			watchCertificateRotation(ctx, cancel, time.Now().Add(-time.Second), forceRestart, nil)
 			if forceRestart {
 				require.ErrorIs(t, ctx.Err(), context.Canceled)
 			} else {
@@ -94,5 +94,5 @@ func TestCertificateRotationRestartPolicy(t *testing.T) {
 func TestCertificateRotationWatcherStopsWithService(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	watchCertificateRotation(ctx, func() { t.Fatal("service cancellation must not trigger certificate rotation") }, time.Now().Add(time.Hour), true)
+	watchCertificateRotation(ctx, func() { t.Fatal("service cancellation must not trigger certificate rotation") }, time.Now().Add(time.Hour), true, nil)
 }

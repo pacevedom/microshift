@@ -72,6 +72,20 @@ keys. Go consumers can use the exported types and `AddToScheme` in
 `github.com/openshift/microshift/pkg/apis/certificates/v1alpha1` to decode the
 versioned documents.
 
+## Applying API Server Certificate Configuration Live
+
+Changes to `apiServer.subjectAltNames` or `apiServer.namedCertificates` take
+effect without restarting `microshift.service`. MicroShift updates the affected
+per-host administrator kubeconfigs and restarts only the API server. The API is
+briefly unavailable. Internal kubeconfigs are unchanged; copy updated admin
+kubeconfigs again if you use copies outside the MicroShift data directory.
+
+A SAN change is rejected while a renewal is pending because it would invalidate
+the prepared certificates. To change SANs as part of a planned renewal, write
+the desired settings, run `microshift certs renew` with the chosen mode, and
+restart MicroShift during the maintenance window. Live reload does not change
+how `certs renew` works or apply changes to certificate lifetimes.
+
 ## Renewing Certificates
 
 Select exactly one renewal mode:

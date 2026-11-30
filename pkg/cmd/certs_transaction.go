@@ -33,9 +33,9 @@ const certificateStartupEtcdTimeout = 30 * time.Second
 
 // Only startup waits for an in-flight certificate operation. CLI access keeps
 // using the non-blocking certificates.Lock directly.
-func waitForCertificateStartupLock(path string, timeout time.Duration) (*os.File, error) {
+func waitForCertificateStartupLock(ctx context.Context, path string, timeout time.Duration) (*os.File, error) {
 	var lock *os.File
-	err := wait.PollUntilContextTimeout(context.Background(), 250*time.Millisecond, timeout, true, func(context.Context) (bool, error) {
+	err := wait.PollUntilContextTimeout(ctx, 250*time.Millisecond, timeout, true, func(context.Context) (bool, error) {
 		var err error
 		lock, err = certificates.Lock(path, true)
 		if errors.Is(err, certificates.ErrBusy) {
@@ -50,6 +50,9 @@ func waitForCertificateStartupLock(path string, timeout time.Duration) (*os.File
 }
 
 func recoverCertificateStartup(transaction *certificates.Transaction, etcdStopped func() error) error {
+	if err := certificates.RecoverAPIFileTransaction(transaction.DataDir); err != nil {
+		return fmt.Errorf("recover API credential activation: %w", err)
+	}
 	if pending, err := transaction.Pending(); err != nil {
 		return err
 	} else if pending {
@@ -84,6 +87,15 @@ func prepareCertificateTransaction(transaction *certificates.Transaction, lockPa
 		return nil, &certificateCommandError{code, err}
 	}
 	release := func() { _ = lock.Close() }
+	liveActivation, err := certificates.PendingAPIFileTransaction(transaction.DataDir)
+	if err != nil {
+		release()
+		return nil, &certificateCommandError{certificatesv1alpha1.ErrorCodeRecoveryFailed, err}
+	}
+	if liveActivation {
+		release()
+		return nil, &certificateCommandError{certificatesv1alpha1.ErrorCodeRecoveryFailed, errors.New("interrupted API credential activation; start or restart MicroShift to recover")}
+	}
 	pending, err := transaction.Pending()
 	if err != nil {
 		release()

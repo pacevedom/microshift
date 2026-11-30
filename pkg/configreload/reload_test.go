@@ -70,12 +70,17 @@ func TestPlanRestartMappings(t *testing.T) {
 		change   func(*config.Config)
 		services []string
 	}{
+		{"certificates.forceRestartOnExpirationImminent", func(c *config.Config) { c.Certificates.ForceRestartOnExpirationImminent = ptr.To(false) }, nil},
+		{"certificates.servingValidity", func(c *config.Config) { c.Certificates.ServingValidity = &metav1.Duration{Duration: time.Hour} }, nil},
+		{"certificates.caValidity", func(c *config.Config) { c.Certificates.CAValidity = &metav1.Duration{Duration: 2 * time.Hour} }, nil},
 		{"apiServer.advertiseAddress", func(c *config.Config) { c.ApiServer.AdvertiseAddress = "192.0.2.1" }, nil},
 		{"apiServer.featureGates.featureSet", func(c *config.Config) { c.ApiServer.FeatureGates.FeatureSet = "CustomNoUpgrade" }, nil},
 		{"apiServer.namedCertificates", func(c *config.Config) {
 			c.ApiServer.NamedCertificates = []config.NamedCertificateEntry{{CertPath: "/tmp/tls.crt"}}
-		}, nil},
-		{"apiServer.subjectAltNames", func(c *config.Config) { c.ApiServer.SubjectAltNames = []string{"api.example.com"} }, nil},
+		}, []string{"api-server-credentials", "kube-apiserver"}},
+		{"apiServer.subjectAltNames", func(c *config.Config) {
+			c.ApiServer.SubjectAltNames = []string{"api.example.com"}
+		}, []string{"api-server-credentials", "kube-apiserver"}},
 		{"apiServer.auditLog.maxFiles", func(c *config.Config) { c.ApiServer.AuditLog.MaxFiles = 20 }, []string{"kube-apiserver"}},
 		{"dns.configFile", func(c *config.Config) { c.DNS.ConfigFile = "/etc/microshift/Corefile" },
 			[]string{"dns-configuration-watcher-manager", "infrastructure-services-manager"}},
@@ -219,6 +224,11 @@ func TestReloadEvents(t *testing.T) {
 		},
 		{name: "event API unavailable", eventErr: errors.New("event API unavailable")},
 		{
+			name:       "pending manual renewal conflicts with credential change",
+			candidate:  "apiServer:\n  subjectAltNames: [api.example.com]\n",
+			restartErr: fmt.Errorf("private-yaml-marker: %w", ErrPendingCertificateRenewal),
+		},
+		{
 			name:      "invalid TLS version",
 			candidate: "apiServer:\n  tls:\n    minVersion: VersionTLSInvalid\n    cipherSuites: [TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256]\n",
 			rejection: "invalid configuration: error validating apiServer.tls: unsupported value VersionTLSInvalid for tls.MinVersion",
@@ -241,6 +251,11 @@ func TestReloadEvents(t *testing.T) {
 		{
 			name:      "unsupported change mixed with a supported change",
 			candidate: "ingress:\n  status: Removed\ndebugging:\n  logLevel: Debug\n",
+			rejection: "one or more changes do not support live reload",
+		},
+		{
+			name:      "startup-only certificate policy blocks the entire candidate",
+			candidate: "certificates:\n  servingValidity: 1008h\napiServer:\n  subjectAltNames: [private-yaml-marker.example.com]\n",
 			rejection: "one or more changes do not support live reload",
 		},
 	} {
@@ -296,6 +311,22 @@ func TestReloadEvents(t *testing.T) {
 				require.Contains(t, event.Note, tc.rejection)
 				require.NotContains(t, event.Note, "private-yaml-marker")
 				require.NotContains(t, event.Note, "Removed")
+			case errors.Is(tc.restartErr, ErrPendingCertificateRenewal):
+				require.Same(t, boot, r.applied)
+				require.Len(t, list.Items, 2)
+				names := make(map[string]string, len(list.Items))
+				for _, event := range list.Items {
+					names[event.Reason] = event.Name
+					if event.Reason == "ConfigReloadRejected" {
+						require.Equal(t, corev1.EventTypeWarning, event.Type)
+						require.Equal(t, node.UID, event.Regarding.UID)
+						require.Contains(t, event.Note, ErrPendingCertificateRenewal.Error())
+						require.NotContains(t, event.Note, "private-yaml-marker")
+					}
+				}
+				id, ok := strings.CutSuffix(names["ConfigReloadRejected"], ".rejected")
+				require.True(t, ok, "expected a ConfigReloadRejected event")
+				require.Equal(t, id+".detected", names["ConfigReloadDetected"])
 			case tc.restartErr != nil:
 				require.Same(t, boot, r.applied)
 				require.Len(t, list.Items, 2)

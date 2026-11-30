@@ -142,19 +142,41 @@ func prerunDataManagement() error {
 	return prerun.DataManagement(dataManager)
 }
 
-func watchCertificateRotation(ctx context.Context, stop context.CancelFunc, rotationDate time.Time, forceRestart bool) {
-	deadline, cancel := context.WithDeadline(ctx, rotationDate)
-	defer cancel()
-	<-deadline.Done()
-	if ctx.Err() != nil {
-		return
+func watchCertificateRotation(ctx context.Context, stop context.CancelFunc, rotationDate time.Time, forceRestart bool, updates <-chan time.Time) {
+	for {
+		timer := time.NewTimer(time.Until(rotationDate))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case rotationDate = <-updates:
+			timer.Stop()
+			continue
+		case <-timer.C:
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		select {
+		case rotationDate = <-updates:
+			continue
+		default:
+		}
+		if forceRestart {
+			klog.Info("Stopping services for certificate rotation")
+			stop()
+			return
+		}
+		klog.Warning("Certificates have reached ExpirationImminent; automatic certificate restart is disabled. Use microshift certs status to inspect active certificates, prepare renewal, and restart MicroShift before they expire")
+		if updates == nil {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case rotationDate = <-updates:
+		}
 	}
-	if forceRestart {
-		klog.Info("Stopping services for certificate rotation")
-		stop()
-		return
-	}
-	klog.Warning("Certificates have reached ExpirationImminent; automatic certificate restart is disabled. Use microshift certs status to inspect active certificates, prepare renewal, and restart MicroShift before they expire")
 }
 
 //nolint:cyclop
@@ -163,14 +185,14 @@ func RunMicroshift(cfg *config.Config) error {
 	if os.Geteuid() > 0 {
 		klog.Fatalf("MicroShift must be run privileged")
 	}
-	// Keep activation/recovery exclusive to startup, but allow pending renewal
-	// while the service is running. The operation lock serializes CLI writers.
+	// The runtime owns active material; the operation lock serializes writers
+	// within it and with the CLI, which can only stage a renewal online.
 	runtimeLock, err := certificates.Lock(certificateRuntimeLockPath, true)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = runtimeLock.Close() }()
-	certificateLock, err := waitForCertificateStartupLock(certificateLockPath, certificateStartupLockTimeout)
+	certificateLock, err := waitForCertificateStartupLock(context.Background(), certificateLockPath, certificateStartupLockTimeout)
 	if err != nil {
 		return err
 	}
@@ -258,8 +280,8 @@ func RunMicroshift(cfg *config.Config) error {
 		klog.Fatalf("failed to retrieve the necessary certificates: %v", err)
 	}
 
-	// create kubeconfig for kube-scheduler, kubelet,controller-manager
-	if err := initKubeconfigs(cfg, certChains, config.DataDir); err != nil {
+	// External admin kubeconfigs are reconciled by the API credentials service.
+	if err := initInternalKubeconfigs(cfg, certChains, config.DataDir); err != nil {
 		klog.Fatalf("failed to create the necessary kubeconfigs for internal components: %v", err)
 	}
 	if err := certificateLock.Close(); err != nil {
@@ -269,9 +291,11 @@ func RunMicroshift(cfg *config.Config) error {
 	// Establish the context we will use to control execution
 	runCtx, runCancel := context.WithCancel(context.Background())
 	m := servicemanager.NewServiceManager(startRec)
+	rotationUpdates := make(chan time.Time, 1)
 	util.Must(m.AddService(&node.NetworkConfiguration{}))
 	util.Must(m.AddService(&controllers.EtcdService{}))
 	util.Must(m.AddService(&sysconfwatch.SysConfWatchController{}))
+	util.Must(m.AddService(&apiServerCredentials{dataDir: config.DataDir, lockPath: certificateLockPath, rotationUpdates: rotationUpdates}))
 	util.Must(m.AddService(&controllers.KubeAPIServer{}))
 	util.Must(m.AddService(&controllers.KubeScheduler{}))
 	util.Must(m.AddService(&controllers.KubeControllerManager{}))
@@ -304,7 +328,7 @@ func RunMicroshift(cfg *config.Config) error {
 		klog.Fatalf("failed to determine when to rotate certificates: %v", err)
 	}
 
-	go watchCertificateRotation(runCtx, runCancel, rotationDate, cfg.Certificates.ForceRestartEnabled())
+	go watchCertificateRotation(runCtx, runCancel, rotationDate, cfg.Certificates.ForceRestartEnabled(), rotationUpdates)
 
 	// Start everything up
 	ready, stopped := make(chan struct{}), make(chan struct{})

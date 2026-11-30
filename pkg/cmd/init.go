@@ -18,10 +18,9 @@ package cmd
 import (
 	"fmt"
 	"net"
-	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
+	"slices"
 	"time"
 
 	"k8s.io/apiserver/pkg/authentication/serviceaccount"
@@ -32,8 +31,6 @@ import (
 	"github.com/openshift/microshift/pkg/util"
 	"github.com/openshift/microshift/pkg/util/cryptomaterial"
 	"github.com/openshift/microshift/pkg/util/cryptomaterial/certchains"
-
-	"k8s.io/klog/v2"
 )
 
 func initCerts(cfg *config.Config) (*certchains.CertificateChains, error) {
@@ -90,19 +87,9 @@ func certificateChainsSetup(cfg *config.Config, dataDir string) (certchains.Cert
 	if err := cfg.Certificates.Validate(); err != nil {
 		return nil, err
 	}
-	// Anchor certificate expiration to the next day. This forces
-	// homogenous expiry dates for all certificates with the same validity.
 	startTime := time.Now()
-	nextMidnight := time.Date(
-		startTime.Year(),
-		startTime.Month(),
-		startTime.Day()+1,
-		0, 0, 0, 0,
-		startTime.Location(),
-	)
 	alignValidity := func(baseValidity time.Duration) time.Duration {
-		targetExpiration := nextMidnight.Add(baseValidity)
-		return time.Until(targetExpiration)
+		return alignedCertificateValidity(startTime, baseValidity)
 	}
 
 	_, svcNet, err := net.ParseCIDR(cfg.Network.ServiceNetwork[0])
@@ -113,21 +100,6 @@ func certificateChainsSetup(cfg *config.Config, dataDir string) (certchains.Cert
 	_, apiServerServiceIP, err := apiserveroptions.ServiceIPRange(*svcNet)
 	if err != nil {
 		return nil, err
-	}
-
-	externalCertNames := []string{
-		cfg.Node.HostnameOverride,
-		"api." + cfg.DNS.BaseDomain,
-	}
-	externalCertNames = append(externalCertNames, cfg.ApiServer.SubjectAltNames...)
-	// When Kube apiserver advertise address matches the node IP we can not add
-	// it to the certificates or else the internal pod access to apiserver is
-	// broken. Because of client-go not using SNI and the way apiserver handles
-	// which certificate to serve which destination IP, internal pods start
-	// getting the external certificate, which is signed by a different CA and
-	// does not match the hostname.
-	if cfg.ApiServer.AdvertiseAddress != cfg.Node.NodeIP {
-		externalCertNames = append(externalCertNames, cfg.Node.NodeIP)
 	}
 
 	certsDir := cryptomaterial.CertsDirectory(dataDir)
@@ -320,17 +292,17 @@ func certificateChainsSetup(cfg *config.Config, dataDir string) (certchains.Cert
 		// this signer replaces the loadbalancer signers of OCP, we don't need those
 		// in Microshift
 		certchains.NewCertificateSigner(
-			"kube-apiserver-external-signer",
+			externalAPISignerName,
 			cryptomaterial.KubeAPIServerExternalSigner(certsDir),
 			alignValidity(cfg.Certificates.CADuration()),
 		).WithService("kube-apiserver").WithServingCertificates(
 			&certchains.ServingCertificateSigningRequestInfo{
 				CSRMeta: certchains.CSRMeta{
-					Name:     "kube-external-serving",
+					Name:     externalAPILeafName,
 					Service:  "kube-apiserver",
 					Validity: alignValidity(cfg.Certificates.ServingDuration()),
 				},
-				Hostnames: externalCertNames,
+				Hostnames: externalAPIServerNames(cfg),
 			},
 		),
 
@@ -446,18 +418,35 @@ func certificateChainsSetup(cfg *config.Config, dataDir string) (certchains.Cert
 	return builder, nil
 }
 
-func initKubeconfigs(
+func alignedCertificateValidity(now time.Time, duration time.Duration) time.Duration {
+	nextMidnight := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, now.Location())
+	return nextMidnight.Add(duration).Sub(now)
+}
+
+func externalAPIServerNames(cfg *config.Config) []string {
+	names := slices.Concat([]string{cfg.Node.HostnameOverride, "api." + cfg.DNS.BaseDomain}, cfg.ApiServer.SubjectAltNames)
+	// Advertising the node IP reserves it for in-cluster clients. Including it
+	// on the external cert as well would make connections without SNI ambiguous.
+	if cfg.ApiServer.AdvertiseAddress != cfg.Node.NodeIP {
+		names = append(names, cfg.Node.NodeIP)
+	}
+	return names
+}
+
+func initKubeconfigs(cfg *config.Config, certChains *certchains.CertificateChains, dataDir string) error {
+	if err := initInternalKubeconfigs(cfg, certChains, dataDir); err != nil {
+		return err
+	}
+	return reconcileExternalAdminKubeconfigs(cfg, dataDir)
+}
+
+func initInternalKubeconfigs(
 	cfg *config.Config,
 	certChains *certchains.CertificateChains,
 	dataDir string,
 ) error {
 	kubeconfigPath := func(id config.KubeConfigID) string {
 		return filepath.Join(dataDir, "resources", string(id), "kubeconfig")
-	}
-	adminRoot := filepath.Join(dataDir, "resources", string(config.KubeAdmin))
-	externalTrustPEM, err := os.ReadFile(cryptomaterial.CACertPath(cryptomaterial.KubeAPIServerExternalSigner(cryptomaterial.CertsDirectory(dataDir))))
-	if err != nil {
-		return fmt.Errorf("failed to load the external trust signer: %v", err)
 	}
 	internalTrustPEM, err := os.ReadFile(cryptomaterial.CACertPath(cryptomaterial.KubeAPIServerLocalhostSigner(cryptomaterial.CertsDirectory(dataDir))))
 	if err != nil {
@@ -467,91 +456,6 @@ func initKubeconfigs(
 	adminKubeconfigCertPEM, adminKubeconfigKeyPEM, err := certChains.GetCertKey("admin-kubeconfig-signer", "admin-kubeconfig-client")
 	if err != nil {
 		return err
-	}
-
-	u, err := url.Parse(cfg.ApiServer.URL)
-	if err != nil {
-		return fmt.Errorf("failed to parse cluster URL: %v", err)
-	}
-
-	// Generate one kubeconfigs per name
-	for _, name := range append(cfg.ApiServer.SubjectAltNames, cfg.Node.HostnameOverride) {
-		path, err := adminKubeconfigPath(adminRoot, name)
-		if err != nil {
-			return err
-		}
-		u.Host = net.JoinHostPort(name, strconv.Itoa(cfg.ApiServer.Port))
-		if err := util.KubeConfigWithClientCerts(
-			path,
-			u.String(),
-			externalTrustPEM,
-			adminKubeconfigCertPEM,
-			adminKubeconfigKeyPEM,
-		); err != nil {
-			return err
-		}
-	}
-
-	if err := cleanupStaleKubeconfigs(cfg, adminRoot); err != nil {
-		klog.Warningf("Unable to remove stale kubeconfigs: %v", err)
-	}
-
-	// Generate kubeconfigs for named certificates
-	for _, customCert := range cfg.ApiServer.NamedCertificates {
-		klog.Infof("Parsing certificate file: %s", customCert.CertPath)
-
-		certsSNIs, err := util.GetSNIsFromCert(customCert.CertPath, customCert.Names)
-		if err != nil {
-			klog.Warningf("Unparsable certificates are ignored, error: %v", err)
-			continue
-		}
-
-		nonWildcardSNI := 0
-		// check for wildcard only certificate
-		for _, sni := range certsSNIs {
-			if !util.IsWildcardDNS(sni) {
-				nonWildcardSNI++
-			}
-		}
-
-		if nonWildcardSNI == 0 {
-			klog.Infof("Only wildcard SNI found - placing NodeIP (%s) in kubeconfig API address (server)", cfg.Node.NodeIP)
-			certsSNIs = []string{cfg.Node.NodeIP}
-		}
-
-		// iterate over the SNIs and generate kubeconfig files
-		for _, dns := range certsSNIs {
-			// check if SNI is allowed
-			if !util.VerifyAllowedSNI(cfg.ApiServer.AdvertiseAddress, cfg.Network.ClusterNetwork, cfg.Network.ServiceNetwork, dns) {
-				klog.Infof("Skipping kubeconfig generation, Certificate SNI is not allowed for %s", dns)
-				continue
-			}
-
-			if util.IsWildcardDNS(dns) {
-				klog.Infof("Skipping kubeconfig generation for wildcard DNS %s", dns)
-				continue
-			}
-			klog.Infof("Generating kubeconfig for DNS %s", dns)
-			ul, err := url.Parse("https://" + net.JoinHostPort(dns, strconv.Itoa(cfg.ApiServer.Port)))
-			if err != nil {
-				klog.Errorf("Error generating kubeconfig for %s: %v", ul, err)
-				continue
-			}
-
-			path, err := adminKubeconfigPath(adminRoot, dns)
-			if err != nil {
-				return err
-			}
-			if err := util.KubeConfigWithClientCerts(
-				path,
-				ul.String(),
-				[]byte{},
-				adminKubeconfigCertPEM,
-				adminKubeconfigKeyPEM,
-			); err != nil {
-				return err
-			}
-		}
 	}
 
 	if err := util.KubeConfigWithClientCerts(
@@ -646,7 +550,7 @@ func initKubeconfigs(
 // Names become directory components. Keep all writes within the configured
 // resource tree, particularly when that tree is a renewal staging directory.
 func adminKubeconfigPath(root, name string) (string, error) {
-	if name == "" || name == "." || name == ".." || filepath.Base(name) != name {
+	if name == "" || name == "." || name == ".." || name == "kubeconfig" || filepath.Base(name) != name {
 		return "", fmt.Errorf("invalid name for generated administrator kubeconfig")
 	}
 	return filepath.Join(root, name, "kubeconfig"), nil
@@ -666,38 +570,4 @@ func certsToRegenerate(inventory certchains.CertificateInventory, now time.Time)
 		}
 	}
 	return regenCerts, nil
-}
-
-func cleanupStaleKubeconfigs(cfg *config.Config, path string) error {
-	currentKubeconfigs := make(map[string]struct{})
-	for _, name := range append(cfg.ApiServer.SubjectAltNames, cfg.Node.HostnameOverride) {
-		currentKubeconfigs[name] = struct{}{}
-	}
-	dirs, err := os.ReadDir(path)
-	if err != nil {
-		return err
-	}
-	for _, dir := range dirs {
-		if !dir.IsDir() {
-			continue
-		}
-
-		originalName := dir.Name()
-		cleanName := filepath.Base(originalName)
-
-		if cleanName != originalName || cleanName == ".." {
-			klog.Warningf("Skipping directory with potentially malicious name: %s", originalName)
-			continue
-		}
-
-		if _, ok := currentKubeconfigs[cleanName]; !ok {
-			kubeConfigPath := filepath.Join(path, cleanName)
-			if err := os.RemoveAll(kubeConfigPath); err != nil {
-				klog.Warningf("Unable to remove %s: %v", kubeConfigPath, err)
-			} else {
-				klog.Infof("Removed stale kubeconfig %s", kubeConfigPath)
-			}
-		}
-	}
-	return nil
 }

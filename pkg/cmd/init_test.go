@@ -16,15 +16,12 @@ limitations under the License.
 package cmd
 
 import (
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/openshift/microshift/pkg/config"
 	"github.com/openshift/microshift/pkg/util/cryptomaterial/certchains"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -138,43 +135,4 @@ func Test_certsToRegenerate(t *testing.T) {
 	unknown := certificateInventoryEntry("test", "unknown", certchains.CertificateRoleClient, certchains.RotationPolicyUnknown, now.Add(-time.Hour), now.Add(time.Hour))
 	_, err = certsToRegenerate(certchains.CertificateInventory{unknown}, now)
 	require.ErrorContains(t, err, "unknown rotation policy")
-}
-
-func Test_removeStaleKubeconfig(t *testing.T) {
-	rootDir, err := os.MkdirTemp("", "test")
-	if err != nil {
-		t.Fatalf("unable to create temporary dir: %v", err)
-	}
-	defer os.RemoveAll(rootDir)
-
-	cfg := &config.Config{
-		Node: config.Node{
-			HostnameOverride: "hostname",
-		},
-		ApiServer: config.ApiServer{
-			SubjectAltNames: []string{"altname1", "altname2"},
-		},
-	}
-	for _, dir := range append(cfg.ApiServer.SubjectAltNames, cfg.Node.HostnameOverride) {
-		assert.NoError(t, os.Mkdir(filepath.Join(rootDir, dir), 0600))
-	}
-
-	staleDir, err := os.MkdirTemp(rootDir, "example")
-	if err != nil {
-		t.Fatalf("unable to create temporary dir: %v", err)
-	}
-	assert.NoError(t, cleanupStaleKubeconfigs(cfg, rootDir))
-	_, err = os.Stat(staleDir)
-	if err == nil {
-		t.Fatalf("%s should have been deleted", staleDir)
-	}
-	if !os.IsNotExist(err) {
-		t.Fatalf("unable to check %s existence: %v", staleDir, err)
-	}
-	for _, dir := range append(cfg.ApiServer.SubjectAltNames, cfg.Node.HostnameOverride) {
-		d := filepath.Join(rootDir, dir)
-		if _, err = os.Stat(d); err != nil {
-			t.Fatalf("dir %s should remain: %v", d, err)
-		}
-	}
 }
