@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/openshift/microshift/pkg/config"
+	"github.com/openshift/microshift/pkg/servicemanager"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -193,13 +194,40 @@ func TestReloadFromDisk(t *testing.T) {
 
 func TestReloadEvents(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		restartErr error
-		eventErr   error
+		name        string
+		restartErr  error
+		failureNote string
+		eventErr    error
+		candidate   string
+		rejection   string
 	}{
 		{name: "services ready"},
-		{name: "service failed", restartErr: errors.New("replacement did not become ready")},
+		{
+			name: "replacement failed but previous configuration was restored",
+			restartErr: &servicemanager.RestartError{
+				Stage:    "start",
+				Service:  "infrastructure-services-manager",
+				Recovery: "restored",
+				Err:      errors.New("replacement error containing a private config value"),
+			},
+			failureNote: "stage: start; failed service: infrastructure-services-manager; recovery: restored",
+		},
+		{
+			name:        "restart failure without service details",
+			restartErr:  errors.New("unstructured error containing a private config value"),
+			failureNote: "stage: unknown; failed service: unknown; recovery: unknown",
+		},
 		{name: "event API unavailable", eventErr: errors.New("event API unavailable")},
+		{
+			name:      "invalid configuration",
+			candidate: "apiServer:\n  tls:\n    minVersion: private-invalid-version\n",
+			rejection: "candidate failed loading or validation",
+		},
+		{
+			name:      "unsupported change mixed with a supported change",
+			candidate: "ingress:\n  status: Removed\ndebugging:\n  logLevel: Debug\n",
+			rejection: "one or more changes do not support live reload",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			boot, err := (config.ConfigFileContents{}).Load()
@@ -219,6 +247,7 @@ func TestReloadEvents(t *testing.T) {
 				applied:   boot,
 				events:    &reloadEventPublisher{client: client, nodeName: node.Name},
 				restart: func(ctx context.Context, _, _ *config.Config, _ ...string) error {
+					require.Empty(t, tc.rejection, "a rejected candidate must not restart any services")
 					list, err := events.List(ctx, metav1.ListOptions{})
 					require.NoError(t, err)
 					if tc.eventErr != nil {
@@ -230,15 +259,45 @@ func TestReloadEvents(t *testing.T) {
 					return tc.restartErr
 				},
 			}
-			writeConfig(t, r.mainFile, "ingress:\n  status: Removed\n")
+			candidate := tc.candidate
+			if candidate == "" {
+				candidate = "ingress:\n  status: Removed\n"
+			}
+			writeConfig(t, r.mainFile, candidate)
 			r.reload(t.Context())
+			if tc.rejection != "" {
+				r.reload(t.Context()) // Unchanged rejected input must not emit another event.
+			}
 			list, err := events.List(t.Context(), metav1.ListOptions{})
 			require.NoError(t, err)
 			switch {
-			case tc.restartErr != nil:
+			case tc.rejection != "":
 				require.Same(t, boot, r.applied)
 				require.Len(t, list.Items, 1)
-				require.Equal(t, "ConfigReloadDetected", list.Items[0].Reason)
+				event := list.Items[0]
+				require.Equal(t, "ConfigReloadRejected", event.Reason)
+				require.Equal(t, corev1.EventTypeWarning, event.Type)
+				require.Equal(t, node.UID, event.Regarding.UID)
+				require.Contains(t, event.Note, tc.rejection)
+				require.NotContains(t, event.Note, "private-invalid-version")
+				require.NotContains(t, event.Note, "Removed")
+			case tc.restartErr != nil:
+				require.Same(t, boot, r.applied)
+				require.Len(t, list.Items, 2)
+				names := make(map[string]string, len(list.Items))
+				for _, event := range list.Items {
+					names[event.Reason] = event.Name
+					if event.Reason == "ConfigReloadFailed" {
+						require.Equal(t, corev1.EventTypeWarning, event.Type)
+						require.Equal(t, node.UID, event.Regarding.UID)
+						require.Contains(t, event.Note, tc.failureNote)
+						require.Contains(t, event.Note, "fields: ingress.status; services: infrastructure-services-manager")
+						require.NotContains(t, event.Note, tc.restartErr.Error())
+					}
+				}
+				id, ok := strings.CutSuffix(names["ConfigReloadFailed"], ".failed")
+				require.True(t, ok, "expected a ConfigReloadFailed event")
+				require.Equal(t, id+".detected", names["ConfigReloadDetected"])
 			case tc.eventErr != nil:
 				require.Equal(t, config.StatusRemoved, r.applied.Ingress.Status)
 				require.Empty(t, list.Items)

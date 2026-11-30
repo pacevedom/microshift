@@ -87,6 +87,7 @@ func (r *reloader) reload(ctx context.Context) {
 	if err != nil {
 		// Boot errors can include the original YAML or configuration values.
 		klog.ErrorS(nil, "MicroShift config reload rejected: candidate failed loading or validation; run microshift show-config for details")
+		r.events.publishRejection(ctx, "candidate failed loading or validation; run microshift show-config for details")
 		return
 	}
 	// Preserve runtime inputs populated at startup, not read from YAML.
@@ -97,6 +98,7 @@ func (r *reloader) reload(ctx context.Context) {
 	plan, err := planRestart(r.applied, candidate)
 	if err != nil {
 		klog.ErrorS(err, "MicroShift config reload rejected")
+		r.events.publishRejection(ctx, "one or more changes do not support live reload; check the MicroShift journal for details")
 		return
 	}
 	if len(plan.services) == 0 || ctx.Err() != nil {
@@ -110,6 +112,9 @@ func (r *reloader) reload(ctx context.Context) {
 	}
 	if err := r.restart(ctx, r.applied, candidate, plan.services...); err != nil {
 		klog.ErrorS(err, "MicroShift config reload failed", "fields", plan.fields, "services", plan.services)
+		if r.events != nil && ctx.Err() == nil {
+			r.events.publishFailure(ctx, reloadID, plan, err)
+		}
 		return
 	}
 	r.applied = candidate

@@ -706,15 +706,21 @@ applied, rejected, or failed.
 
 For a supported configuration change, MicroShift emits `ConfigReloadDetected`
 before restarting the affected services and `ConfigReloadApplied` after those
-services report ready. These Kubernetes Events refer to the MicroShift Node and
-show the changed field names and affected services, not the configuration
-values.
+services report ready. If MicroShift rejects an invalid configuration or an
+unsupported live change before restarting any services, it emits a
+`ConfigReloadRejected` Warning Event instead. If the restart attempt fails
+after `ConfigReloadDetected`, MicroShift emits `ConfigReloadFailed`, a Warning
+Event with the same reload ID. It reports the failed stage and service when
+known, and whether the previous configuration was left running (`unchanged`),
+`restored`, or could not be restored (`restore-failed`). When the outcome is
+unavailable, the Event reports `unknown`. These Events refer to the MicroShift
+Node and do not include configuration values.
 
 ```bash
 oc get events.events.k8s.io -n kube-system \
   --field-selector=reportingController=microshift.openshift.io/config-reload
 ```
 
-Events are best effort. If no new `ConfigReloadApplied` Event appears, the reload
-is not confirmed; check the MicroShift journal for details. An applied Event
-does not mean workload rollouts have finished.
+Events are best effort. If the API is unavailable or a reload has no terminal
+Event, check the MicroShift journal for details. An applied Event does not mean
+workload rollouts have finished.

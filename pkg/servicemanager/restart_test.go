@@ -66,6 +66,11 @@ func TestRestartServices(t *testing.T) {
 
 		err := m.RestartServices(t.Context(), previous, invalid, "root", "child")
 		require.ErrorIs(t, err, prepareErr)
+		var failure *RestartError
+		require.ErrorAs(t, err, &failure)
+		require.Equal(t, "prepare", failure.Stage)
+		require.Equal(t, "child", failure.Service)
+		require.Equal(t, "unchanged", failure.Recovery)
 		require.NoError(t, original["root"].Err(), "preparation failure must not stop an earlier target")
 		require.NoError(t, original["child"].Err())
 		require.ErrorContains(t, m.RestartServices(t.Context(), previous, candidate, "root", "not-registered"), "not-registered")
@@ -90,12 +95,14 @@ func TestRestartServices(t *testing.T) {
 	})
 }
 
-func TestRestartServicesRestoresPrevious(t *testing.T) {
+func TestRestartServicesRecovery(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m := NewServiceManager(startuprecorder.New())
 		previous := &config.Config{Ingress: config.IngressConfig{Status: config.StatusManaged}}
 		candidate := &config.Config{Ingress: config.IngressConfig{Status: config.StatusRemoved}}
 		startupErr := errors.New("router reconcile failed")
+		restoreErr := errors.New("router could not be restored")
+		failRestore := false
 		states := make(chan config.IngressStatusEnum, 3)
 		require.NoError(t, m.AddService(preparingService{
 			GenericService: NewGenericService("infrastructure-services-manager", nil, nil),
@@ -105,6 +112,9 @@ func TestRestartServicesRestoresPrevious(t *testing.T) {
 					states <- cfg.Ingress.Status
 					if cfg == candidate {
 						return startupErr
+					}
+					if failRestore {
+						return restoreErr
 					}
 					close(ready)
 					return nil // Completed one-shot runs must still be restartable.
@@ -120,10 +130,31 @@ func TestRestartServicesRestoresPrevious(t *testing.T) {
 		err := m.RestartServices(t.Context(), previous, candidate, "infrastructure-services-manager")
 		require.ErrorIs(t, err, startupErr)
 		require.ErrorContains(t, err, "previous configuration restored")
+		var failure *RestartError
+		require.ErrorAs(t, err, &failure)
+		require.Equal(t, "start", failure.Stage)
+		require.Equal(t, "infrastructure-services-manager", failure.Service)
+		require.Equal(t, "restored", failure.Recovery)
 		require.Equal(t, config.StatusRemoved, <-states)
 		require.Equal(t, config.StatusManaged, <-states)
 		synctest.Wait()
 		require.Empty(t, m.ErrChan(), "failure before readiness must not shut down MicroShift")
+
+		failRestore = true
+		err = m.RestartServices(t.Context(), previous, candidate, "infrastructure-services-manager")
+		require.ErrorIs(t, err, startupErr)
+		require.ErrorIs(t, err, restoreErr)
+		require.ErrorAs(t, err, &failure)
+		require.Equal(t, "start", failure.Stage)
+		require.Equal(t, "infrastructure-services-manager", failure.Service)
+		require.Equal(t, "restore-failed", failure.Recovery)
+		require.Equal(t, config.StatusRemoved, <-states)
+		require.Equal(t, config.StatusManaged, <-states)
+		err = m.RestartServices(t.Context(), previous, candidate, "infrastructure-services-manager")
+		require.ErrorContains(t, err, "previous configuration could not be restored")
+		require.ErrorAs(t, err, &failure)
+		require.Equal(t, "restore-failed", failure.Recovery)
+		require.Empty(t, states, "subsequent reloads must not launch any service after a failed restore")
 		cancel()
 		<-stopped
 	})

@@ -12,6 +12,28 @@ import (
 
 const restartTimeout = time.Minute
 
+// RestartError identifies the stage and, when known, the service that failed.
+// RestartServices reports recovery as unchanged, restored, restore-failed, or
+// unknown if the request ended before recovery could run.
+type RestartError struct {
+	Stage    string
+	Service  string
+	Recovery string
+	Err      error
+}
+
+func (e *RestartError) Error() string { return e.Err.Error() }
+func (e *RestartError) Unwrap() error { return e.Err }
+
+func restartFailure(err error, stage, recovery string) *RestartError {
+	failure, ok := err.(*RestartError)
+	if !ok {
+		failure = &RestartError{Stage: stage, Err: err}
+	}
+	failure.Recovery = recovery
+	return failure
+}
+
 // RestartServices prepares all named services before stopping any of them. It
 // stops the explicit set in reverse dependency order, then starts ready
 // branches concurrently using candidate. It does not select dependents that
@@ -23,35 +45,42 @@ func (m *ServiceManager) RestartServices(ctx context.Context, previous, candidat
 		return nil
 	}
 	if previous == nil || candidate == nil {
-		return errors.New("restart requires previous and candidate configurations")
+		return restartFailure(errors.New("restart requires previous and candidate configurations"), "prepare", "unchanged")
 	}
 	if !m.lifecycleMu.TryLock() {
-		return errors.New("a service lifecycle operation is already in progress")
+		return restartFailure(errors.New("a service lifecycle operation is already in progress"), "prepare", "unchanged")
 	}
 	defer m.lifecycleMu.Unlock()
 	if m.restartErr != nil {
-		return fmt.Errorf("previous configuration could not be restored; restart MicroShift before reloading: %w", m.restartErr)
+		err := fmt.Errorf("previous configuration could not be restored; restart MicroShift before reloading: %w", m.restartErr)
+		return restartFailure(err, "prepare", "restore-failed")
 	}
 
 	targets, err := m.restartTargets(names)
 	if err != nil {
-		return err
+		return restartFailure(err, "prepare", "unchanged")
 	}
 	attempt, cancel := context.WithTimeout(ctx, restartTimeout)
 	defer cancel()
 	prepared, err := prepareRestarts(attempt, targets, candidate)
 	if err != nil {
-		return err
+		return restartFailure(err, "prepare", "unchanged")
 	}
 	if err := attempt.Err(); err != nil {
-		return err
+		return restartFailure(err, "prepare", "unchanged")
 	}
 
+	stage := "stop"
 	if err = m.stopServices(attempt, names); err == nil {
+		stage = "start"
 		err = m.startRestarts(attempt, prepared)
 	}
-	if err == nil || ctx.Err() != nil {
-		return err
+	if err == nil {
+		return nil
+	}
+	failure := restartFailure(err, stage, "unknown")
+	if ctx.Err() != nil {
+		return failure
 	}
 
 	restore, cancelRestore := context.WithTimeout(ctx, restartTimeout)
@@ -65,9 +94,13 @@ func (m *ServiceManager) RestartServices(ctx context.Context, previous, candidat
 	}
 	if restoreErr != nil {
 		m.restartErr = restoreErr
-		return errors.Join(err, fmt.Errorf("restore previous configuration (requires MicroShift restart): %w", restoreErr))
+		failure.Recovery = "restore-failed"
+		failure.Err = errors.Join(failure.Err, fmt.Errorf("restore previous configuration (requires MicroShift restart): %w", restoreErr))
+		return failure
 	}
-	return fmt.Errorf("previous configuration restored: %w", err)
+	failure.Recovery = "restored"
+	failure.Err = fmt.Errorf("previous configuration restored: %w", failure.Err)
+	return failure
 }
 
 // restartTargets verifies the full request before preparation or cancellation.
@@ -96,7 +129,11 @@ func (m *ServiceManager) restartTargets(names []string) ([]Service, error) {
 	for _, service := range targets {
 		for _, dependency := range service.Dependencies() {
 			if _, restarting := selected[dependency]; !restarting && !m.runs[dependency].isReady() {
-				return nil, fmt.Errorf("cannot restart service %q: dependency %q is not ready", service.Name(), dependency)
+				return nil, &RestartError{
+					Stage:   "prepare",
+					Service: service.Name(),
+					Err:     fmt.Errorf("cannot restart service %q: dependency %q is not ready", service.Name(), dependency),
+				}
 			}
 		}
 	}
@@ -117,7 +154,11 @@ func prepareRestarts(ctx context.Context, targets []Service, cfg *config.Config)
 		}
 		runner, err := service.PrepareRun(ctx, cfg)
 		if err != nil {
-			return nil, fmt.Errorf("prepare service %q: %w", service.Name(), err)
+			return nil, &RestartError{
+				Stage:   "prepare",
+				Service: service.Name(),
+				Err:     fmt.Errorf("prepare service %q: %w", service.Name(), err),
+			}
 		}
 		prepared[service.Name()] = preparedRestart{service, runner, make(chan struct{})}
 	}
@@ -136,7 +177,7 @@ func (m *ServiceManager) startRestarts(ctx context.Context, prepared map[string]
 				}
 			}
 			if err := m.startPreparedService(ctx, target.service, target.runner); err != nil {
-				return err
+				return &RestartError{Stage: "start", Service: target.service.Name(), Err: err}
 			}
 			close(target.ready)
 			return nil

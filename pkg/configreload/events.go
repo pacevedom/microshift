@@ -2,14 +2,17 @@ package configreload
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/openshift/microshift/pkg/config"
+	"github.com/openshift/microshift/pkg/servicemanager"
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/klog/v2"
@@ -33,6 +36,32 @@ func newReloadEventPublisher(cfg *config.Config) (*reloadEventPublisher, error) 
 }
 
 func (p *reloadEventPublisher) publish(ctx context.Context, reloadID, phase string, plan restartPlan) {
+	note := fmt.Sprintf("Configuration reload %s; fields: %s; services: %s", strings.ToLower(phase), strings.Join(plan.fields, ", "), strings.Join(plan.services, ", "))
+	p.publishEvent(ctx, reloadID, phase, corev1.EventTypeNormal, note)
+}
+
+func (p *reloadEventPublisher) publishRejection(ctx context.Context, detail string) {
+	if p == nil {
+		return
+	}
+	p.publishEvent(ctx, string(uuid.NewUUID()), "Rejected", corev1.EventTypeWarning, "Configuration reload rejected: "+detail)
+}
+
+func (p *reloadEventPublisher) publishFailure(ctx context.Context, reloadID string, plan restartPlan, err error) {
+	stage, service, recovery := "unknown", "unknown", "unknown"
+	if failure, ok := errors.AsType[*servicemanager.RestartError](err); ok {
+		stage, recovery = failure.Stage, failure.Recovery
+		if failure.Service != "" {
+			service = failure.Service
+		}
+	}
+	// Service errors can contain configuration values. Only publish the structured metadata.
+	note := fmt.Sprintf("Configuration reload failed; stage: %s; failed service: %s; recovery: %s; fields: %s; services: %s",
+		stage, service, recovery, strings.Join(plan.fields, ", "), strings.Join(plan.services, ", "))
+	p.publishEvent(ctx, reloadID, "Failed", corev1.EventTypeWarning, note)
+}
+
+func (p *reloadEventPublisher) publishEvent(ctx context.Context, reloadID, phase, eventType, note string) {
 	// Events are diagnostic. The API may be unavailable; don't let publishing
 	// hold up a service restart or change the outcome of an applied reload.
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -45,16 +74,14 @@ func (p *reloadEventPublisher) publish(ctx context.Context, reloadID, phase stri
 		return
 	}
 
-	phase = strings.ToLower(phase)
-	note := fmt.Sprintf("Configuration reload %s; fields: %s; services: %s", phase, strings.Join(plan.fields, ", "), strings.Join(plan.services, ", "))
 	// The events.k8s.io/v1 API limits the note to 1024 bytes.
 	if len(note) > 1024 {
 		note = note[:1021] + "..."
 	}
 	_, err = p.client.EventsV1().Events(metav1.NamespaceSystem).Create(ctx, &eventsv1.Event{
 		ObjectMeta: metav1.ObjectMeta{
-			// Use one distinct pair per reload instead of aggregating consecutive edits.
-			Name:      "microshift-config-reload." + reloadID + "." + phase,
+			// Keep attempts distinct. Events for the same attempt share a reload ID.
+			Name:      "microshift-config-reload." + reloadID + "." + strings.ToLower(phase),
 			Namespace: metav1.NamespaceSystem,
 		},
 		EventTime:           metav1.NowMicro(),
@@ -64,7 +91,7 @@ func (p *reloadEventPublisher) publish(ctx context.Context, reloadID, phase stri
 		Reason:              reason,
 		Regarding:           corev1.ObjectReference{APIVersion: "v1", Kind: "Node", Name: node.Name, UID: node.UID},
 		Note:                note,
-		Type:                corev1.EventTypeNormal,
+		Type:                eventType,
 	}, metav1.CreateOptions{})
 	if err != nil {
 		klog.ErrorS(err, "Could not publish MicroShift config reload event", "reason", reason)

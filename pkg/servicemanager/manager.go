@@ -279,7 +279,7 @@ func (m *ServiceManager) stopServices(ctx context.Context, names []string) error
 				continue
 			}
 			if err := ctx.Err(); err != nil {
-				return fmt.Errorf("stopping service %q: %w", name, err)
+				return &RestartError{Stage: "stop", Service: name, Err: fmt.Errorf("stopping service %q: %w", name, err)}
 			}
 			klog.InfoS("SERVICE STOPPING", "service", name)
 			run.cancel()
@@ -300,7 +300,7 @@ func (m *ServiceManager) stopServices(ctx context.Context, names []string) error
 		case <-ctx.Done():
 			for name, state := range pending {
 				if state.dependents == 0 && !sigchannel.IsClosed(m.runs[name].stopped) {
-					return fmt.Errorf("stopping service %q: %w", name, ctx.Err())
+					return &RestartError{Stage: "stop", Service: name, Err: fmt.Errorf("stopping service %q: %w", name, ctx.Err())}
 				}
 			}
 			return fmt.Errorf("stopping services: %w", ctx.Err())
