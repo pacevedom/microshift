@@ -737,7 +737,7 @@ func (c *Config) validate() error {
 	}
 
 	if err := c.ApiServer.TLS.Validate(); err != nil {
-		return fmt.Errorf("error validating apiServer.tls: %v", err)
+		return fmt.Errorf("error validating apiServer.tls: %w", err)
 	}
 
 	if err := c.Telemetry.validate(); err != nil {

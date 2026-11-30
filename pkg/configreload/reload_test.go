@@ -219,8 +219,23 @@ func TestReloadEvents(t *testing.T) {
 		},
 		{name: "event API unavailable", eventErr: errors.New("event API unavailable")},
 		{
-			name:      "invalid configuration",
-			candidate: "apiServer:\n  tls:\n    minVersion: private-invalid-version\n",
+			name:      "invalid TLS version",
+			candidate: "apiServer:\n  tls:\n    minVersion: VersionTLSInvalid\n    cipherSuites: [TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256]\n",
+			rejection: "invalid configuration: error validating apiServer.tls: unsupported value VersionTLSInvalid for tls.MinVersion",
+		},
+		{
+			name:      "unsupported TLS cipher",
+			candidate: "apiServer:\n  tls:\n    minVersion: VersionTLS12\n    cipherSuites: [TLS_INVALID_CIPHER]\n",
+			rejection: "invalid configuration: error validating apiServer.tls: unsupported cipher suite TLS_INVALID_CIPHER for TLS version VersionTLS12",
+		},
+		{
+			name:      "etcd memory limit below minimum",
+			candidate: "etcd:\n  memoryLimitMB: 1\n",
+			rejection: "invalid configuration: etcd.memoryLimitMB value 1 is below the minimum allowed",
+		},
+		{
+			name:      "malformed YAML",
+			candidate: "apiServer: [private-yaml-marker\n",
 			rejection: "candidate failed loading or validation",
 		},
 		{
@@ -279,7 +294,7 @@ func TestReloadEvents(t *testing.T) {
 				require.Equal(t, corev1.EventTypeWarning, event.Type)
 				require.Equal(t, node.UID, event.Regarding.UID)
 				require.Contains(t, event.Note, tc.rejection)
-				require.NotContains(t, event.Note, "private-invalid-version")
+				require.NotContains(t, event.Note, "private-yaml-marker")
 				require.NotContains(t, event.Note, "Removed")
 			case tc.restartErr != nil:
 				require.Same(t, boot, r.applied)

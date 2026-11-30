@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 )
@@ -40,7 +41,8 @@ func (t *Telemetry) validate() error {
 	}
 	if t.Proxy != "" {
 		if _, err := url.Parse(t.Proxy); err != nil {
-			return fmt.Errorf("invalid telemetry proxy URL: %s", t.Proxy)
+			// The malformed URL may include proxy credentials.
+			return errors.New("invalid telemetry proxy URL")
 		}
 	}
 	return nil

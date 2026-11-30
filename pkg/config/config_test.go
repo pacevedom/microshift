@@ -566,6 +566,14 @@ func TestGetActiveConfigFromYAML(t *testing.T) {
 	})
 }
 
+func TestTelemetryProxyValidationDoesNotExposeCredentials(t *testing.T) {
+	telemetry := Telemetry{
+		Status: StatusEnabled,
+		Proxy:  "http://proxy-user:proxy-test-secret@proxy.invalid:bad-port",
+	}
+	assert.EqualError(t, telemetry.validate(), "invalid telemetry proxy URL")
+}
+
 // Test the validation logic
 func TestValidate(t *testing.T) {
 	mkDefaultConfig := func() *Config {

@@ -85,9 +85,13 @@ func (r *reloader) reload(ctx context.Context) {
 	r.observed, r.checked = files, true
 	candidate, err := files.Load()
 	if err != nil {
-		// Boot errors can include the original YAML or configuration values.
-		klog.ErrorS(nil, "MicroShift config reload rejected: candidate failed loading or validation; run microshift show-config for details")
-		r.events.publishRejection(ctx, "candidate failed loading or validation; run microshift show-config for details")
+		detail := "candidate failed loading or validation; run microshift show-config for details"
+		klog.ErrorS(nil, "MicroShift config reload rejected: "+detail)
+		// Other loader errors can contain whole YAML fragments or unrelated values.
+		if validationErr, ok := errors.AsType[*config.ValidationError](err); ok {
+			detail = validationErr.Error()
+		}
+		r.events.publishRejection(ctx, detail)
 		return
 	}
 	// Preserve runtime inputs populated at startup, not read from YAML.

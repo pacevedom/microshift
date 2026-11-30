@@ -29,6 +29,20 @@ func (f ConfigFileContents) Load() (*Config, error) {
 	return getActiveConfigFromYAMLDropins(f)
 }
 
+// ValidationError reports a failure from validating the merged configuration,
+// rather than reading, decoding, merging, or computing configuration values.
+type ValidationError struct {
+	err error
+}
+
+func (e *ValidationError) Error() string {
+	return "invalid configuration: " + e.err.Error()
+}
+
+func (e *ValidationError) Unwrap() error {
+	return e.err
+}
+
 func getActiveConfigFromYAMLDropins(yamlDropins [][]byte) (*Config, error) {
 	var mergedUserConfigPatch []byte
 
@@ -73,7 +87,7 @@ func getActiveConfigFromYAMLDropins(yamlDropins [][]byte) (*Config, error) {
 	}
 
 	if err := cfg.validate(); err != nil {
-		return nil, fmt.Errorf("invalid configuration: %w", err)
+		return nil, &ValidationError{err: err}
 	}
 
 	return cfg, nil
