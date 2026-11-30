@@ -466,7 +466,7 @@ func TestGetActiveConfigFromYAML(t *testing.T) {
 
 	for _, tt := range ttests {
 		t.Run(tt.name, func(t *testing.T) {
-			config, err := getActiveConfigFromYAMLDropins([][]byte{[]byte(tt.config)})
+			config, err := (ConfigFileContents{[]byte(tt.config)}).Load()
 			// If we have any warnings, drop them. Use an empty array
 			// instead of nil so that we can differentiate between
 			// unexpected warnings (where we get an array instead of
@@ -494,7 +494,7 @@ func TestGetActiveConfigFromYAML(t *testing.T) {
 	}
 
 	t.Run("multiple-drop-ins", func(t *testing.T) {
-		dropins := [][]byte{
+		dropins := ConfigFileContents{
 			// Individual fields should be overwritten
 			[]byte(dedent(`
             ingress:
@@ -558,7 +558,7 @@ func TestGetActiveConfigFromYAML(t *testing.T) {
 			},
 		}
 
-		config, err := getActiveConfigFromYAMLDropins(dropins)
+		config, err := dropins.Load()
 		assert.NoError(t, err)
 
 		config.userSettings = nil

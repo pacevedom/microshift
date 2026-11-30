@@ -197,6 +197,100 @@ func TestReloadFromDisk(t *testing.T) {
 	require.Equal(t, []string{replacement, masked}, attempts, "a failed restart must not advance the applied config")
 }
 
+func TestReloadPauseAndResume(t *testing.T) {
+	const (
+		pause   = "configReload: {enabled: false}\n"
+		resume  = "configReload: {enabled: true}\n"
+		invalid = "apiServer: {tls: {minVersion: VersionTLSInvalid}}\n"
+	)
+	dir := t.TempDir()
+	mainFile := filepath.Join(dir, "config.yaml")
+	dropInDir := filepath.Join(dir, "config.d")
+	require.NoError(t, os.Mkdir(dropInDir, 0700))
+	switchFile := filepath.Join(dropInDir, "90-reload.yaml")
+	audit := func(maxFiles int) string {
+		return fmt.Sprintf("apiServer: {auditLog: {maxFiles: %d}}\n", maxFiles)
+	}
+	writeConfig(t, mainFile, audit(20))
+	writeConfig(t, switchFile, pause)
+	files, err := config.ReadConfigFiles(mainFile, dropInDir)
+	require.NoError(t, err)
+	boot, err := files.Load()
+	require.NoError(t, err)
+	require.Equal(t, 20, boot.ApiServer.AuditLog.MaxFiles, "startup applies the config even when live reload is paused")
+	require.Equal(t, ptr.To(false), boot.ConfigReload.Enabled)
+
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "test-node", UID: "node-uid"}}
+	client := fake.NewClientset(node)
+	var restarts [][2]int
+	r := reloader{
+		mainFile:  mainFile,
+		dropInDir: dropInDir,
+		applied:   boot,
+		events:    &reloadEventPublisher{client: client, nodeName: node.Name},
+		restart: func(_ context.Context, previous, candidate *config.Config, names ...string) error {
+			require.Equal(t, []string{"kube-apiserver"}, names)
+			restarts = append(restarts, [2]int{previous.ApiServer.AuditLog.MaxFiles, candidate.ApiServer.AuditLog.MaxFiles})
+			return nil
+		},
+	}
+	reload := func() { r.reload(t.Context()) }
+	eventReasons := func(want ...string) {
+		t.Helper()
+		list, err := client.EventsV1().Events(metav1.NamespaceSystem).List(t.Context(), metav1.ListOptions{})
+		require.NoError(t, err)
+		var got []string
+		for _, event := range list.Items {
+			got = append(got, event.Reason)
+			if event.Reason == "ConfigReloadApplied" {
+				require.Contains(t, event.Note, "; fields: apiServer.auditLog.maxFiles; ")
+			}
+		}
+		require.ElementsMatch(t, want, got)
+	}
+	writeConfig(t, switchFile, resume)
+	reload()
+	eventReasons()
+	require.Empty(t, restarts, "enabling live reload alone does not restart services")
+
+	writeConfig(t, switchFile, pause)
+	writeConfig(t, mainFile, "apiServer: {auditLog: {maxFiles: []}}\n")
+	reload()
+	eventReasons()
+	require.Same(t, boot, r.applied)
+	require.Empty(t, restarts)
+
+	writeConfig(t, mainFile, invalid)
+	writeConfig(t, switchFile, resume)
+	reload()
+	eventReasons("ConfigReloadRejected")
+	require.Same(t, boot, r.applied)
+	require.Empty(t, restarts)
+
+	writeConfig(t, mainFile, audit(25))
+	reload()
+	require.Equal(t, [][2]int{{20, 25}}, restarts)
+
+	// A single edit can pause live reload and stash another setting.
+	writeConfig(t, switchFile, pause+audit(30))
+	reload()
+	writeConfig(t, switchFile, pause+audit(35))
+	reload()
+	require.Equal(t, [][2]int{{20, 25}}, restarts)
+	eventReasons("ConfigReloadRejected", "ConfigReloadDetected", "ConfigReloadApplied")
+
+	// Removing the pause override restores the default and applies only the
+	// latest config, not the previous values from the pause drop-in.
+	writeConfig(t, mainFile, audit(40))
+	reload()
+	require.Equal(t, [][2]int{{20, 25}}, restarts)
+	require.NoError(t, os.Remove(switchFile))
+	reload()
+	require.Equal(t, [][2]int{{20, 25}, {25, 40}}, restarts)
+	require.Equal(t, ptr.To(true), r.applied.ConfigReload.Enabled)
+	eventReasons("ConfigReloadRejected", "ConfigReloadDetected", "ConfigReloadApplied", "ConfigReloadDetected", "ConfigReloadApplied")
+}
+
 func TestReloadEvents(t *testing.T) {
 	for _, tc := range []struct {
 		name        string

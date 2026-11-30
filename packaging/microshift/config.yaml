@@ -100,6 +100,11 @@ clusterToCluster:
         # Must be between 1 and 252 (253-255 are reserved by the kernel).
         # Must differ from routeTableID.
         serviceRouteTableID: 201
+# ConfigReload controls whether MicroShift applies config file changes at runtime.
+configReload:
+    # Enabled allows supported configuration changes to be applied without restarting MicroShift.
+    # Defaults to true. Files are still watched when disabled, so this setting can be changed live.
+    enabled: true
 debugging:
     # Valid values are: "Normal", "Debug", "Trace", "TraceAll".
     # Defaults to "Normal".

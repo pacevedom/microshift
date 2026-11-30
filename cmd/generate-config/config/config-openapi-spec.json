@@ -4,6 +4,7 @@
     "apiServer",
     "certificates",
     "clusterToCluster",
+    "configReload",
     "debugging",
     "dns",
     "etcd",
@@ -291,6 +292,17 @@
               "minimum": 1
             }
           }
+        }
+      }
+    },
+    "configReload": {
+      "description": "ConfigReload controls whether MicroShift applies config file changes at runtime.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Enabled allows supported configuration changes to be applied without restarting MicroShift.\nDefaults to true. Files are still watched when disabled, so this setting can be changed live.",
+          "type": "boolean",
+          "default": true
         }
       }
     },

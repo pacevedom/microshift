@@ -88,7 +88,7 @@ func (r *reloader) reload(ctx context.Context) {
 		return
 	}
 	r.observed, r.checked = files, true
-	candidate, err := files.Load()
+	candidate, err := files.LoadForReload()
 	if err != nil {
 		detail := "candidate failed loading or validation; run microshift show-config for details"
 		klog.ErrorS(nil, "MicroShift config reload rejected: "+detail)
@@ -97,6 +97,10 @@ func (r *reloader) reload(ctx context.Context) {
 			detail = validationErr.Error()
 		}
 		r.events.publishRejection(ctx, detail)
+		return
+	}
+	if candidate == nil {
+		// Keep the last applied snapshot so resuming applies all pending changes.
 		return
 	}
 	// Preserve runtime inputs populated at startup, not read from YAML.

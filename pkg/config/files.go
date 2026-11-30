@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	jsonpatch "github.com/evanphx/json-patch"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/yaml"
 )
 
@@ -26,7 +27,13 @@ type ConfigFileContents [][]byte
 
 // Load merges, defaults, and validates the configuration in the snapshot.
 func (f ConfigFileContents) Load() (*Config, error) {
-	return getActiveConfigFromYAMLDropins(f)
+	return f.load(false)
+}
+
+// LoadForReload merges the snapshot and checks the live reload switch before
+// loading or validating any other setting. It returns (nil, nil) when paused.
+func (f ConfigFileContents) LoadForReload() (*Config, error) {
+	return f.load(true)
 }
 
 // ValidationError reports a failure from validating the merged configuration,
@@ -43,11 +50,11 @@ func (e *ValidationError) Unwrap() error {
 	return e.err
 }
 
-func getActiveConfigFromYAMLDropins(yamlDropins [][]byte) (*Config, error) {
+func (f ConfigFileContents) load(forReload bool) (*Config, error) {
 	var mergedUserConfigPatch []byte
 
 	// Convert YAMLs to JSONs and merge them together to get a single configuration from the user.
-	for _, dropin := range yamlDropins {
+	for _, dropin := range f {
 		if strings.TrimSpace(string(dropin)) == "" {
 			continue
 		}
@@ -67,6 +74,18 @@ func getActiveConfigFromYAMLDropins(yamlDropins [][]byte) (*Config, error) {
 			return nil, fmt.Errorf("failed to merge dropin (%q) into the config patch (%q): %w", string(jsonDropin), string(mergedUserConfigPatch), err)
 		}
 		mergedUserConfigPatch = patched
+	}
+
+	if forReload && len(mergedUserConfigPatch) != 0 {
+		var control struct {
+			ConfigReload ConfigReload `json:"configReload"`
+		}
+		if err := json.Unmarshal(mergedUserConfigPatch, &control); err != nil {
+			return nil, fmt.Errorf("failed to read config reload settings: %w", err)
+		}
+		if !ptr.Deref(control.ConfigReload.Enabled, true) {
+			return nil, nil
+		}
 	}
 
 	cfg := &Config{}

@@ -47,6 +47,8 @@ clusterToCluster:
     routing:
         routeTableID: 0
         serviceRouteTableID: 0
+configReload:
+    enabled:
 debugging:
     logLevel: ""
 dns:
@@ -220,6 +222,8 @@ clusterToCluster:
     routing:
         routeTableID: 200
         serviceRouteTableID: 201
+configReload:
+    enabled: true
 debugging:
     logLevel: Normal
 dns:
@@ -678,6 +682,26 @@ Some additional rules:
 ### Live reload
 
 MicroShift watches the main configuration file and YAML drop-ins after startup.
+
+Live reload is enabled by default. To pause it without restarting MicroShift,
+set `configReload.enabled: false` in the main file or a drop-in:
+
+```yaml
+configReload:
+  enabled: false
+```
+
+MicroShift keeps watching the files but does not apply settings from a
+configuration with live reload disabled, including other settings in the same
+edit. An in-progress reload is not canceled. Set `enabled: true` or remove the
+disabling override to resume. MicroShift compares the latest configuration on
+disk with the last successfully applied configuration, without replaying
+intermediate edits. Changing only the switch restarts no services.
+The YAML still needs to be readable so MicroShift can determine the switch.
+
+A MicroShift process start still loads and validates the full configuration
+even if live reload is paused.
+
 The following changes can be applied without restarting the MicroShift process:
 
 - `apiServer.auditLog` and `apiServer.tls`. The TLS policy is shared by several

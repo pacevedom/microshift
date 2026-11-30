@@ -70,6 +70,8 @@ type Config struct {
 
 	C2CC C2CC `json:"clusterToCluster"`
 
+	ConfigReload ConfigReload `json:"configReload"`
+
 	// Internal-only fields
 	userSettings *Config `json:"-"` // the values read from the config file
 
@@ -78,6 +80,14 @@ type Config struct {
 	Warnings []string `json:"-"` // Warnings that should not prevent the service from starting.
 
 	Certificates Certificates `json:"certificates"`
+}
+
+// ConfigReload controls whether MicroShift applies config file changes at runtime.
+type ConfigReload struct {
+	// Enabled allows supported configuration changes to be applied without restarting MicroShift.
+	// Defaults to true. Files are still watched when disabled, so this setting can be changed live.
+	// +kubebuilder:default=true
+	Enabled *bool `json:"enabled,omitempty"`
 }
 
 // NewDefault creates a new Config struct populated with the
@@ -118,6 +128,7 @@ func (c *Config) fillDefaults() error {
 		LogLevel: "Normal",
 	}
 	c.Certificates = certificateDefaults()
+	c.ConfigReload.Enabled = ptr.To(true)
 	c.ApiServer = ApiServer{
 		SubjectAltNames: subjectAltNames,
 		URL:             "https://localhost:6443",
@@ -221,6 +232,9 @@ func (c *Config) fillDefaults() error {
 // (usually the defaults).
 func (c *Config) incorporateUserSettings(u *Config) {
 	c.userSettings = u
+	if u.ConfigReload.Enabled != nil {
+		c.ConfigReload.Enabled = ptr.To(*u.ConfigReload.Enabled)
+	}
 	if u.Certificates.ForceRestartOnExpirationImminent != nil {
 		c.Certificates.ForceRestartOnExpirationImminent = ptr.To(*u.Certificates.ForceRestartOnExpirationImminent)
 	}

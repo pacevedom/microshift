@@ -127,7 +127,7 @@ func TestDNS_ConfigFile_IncorporatedFromDropIn(t *testing.T) {
 	tmpFile := createTempCorefile(t, ".:5353 {\n    whoami\n    reload\n}\n")
 
 	yamlConfig := fmt.Sprintf("dns:\n  configFile: %s\n", tmpFile)
-	config, err := getActiveConfigFromYAMLDropins([][]byte{[]byte(yamlConfig)})
+	config, err := (ConfigFileContents{[]byte(yamlConfig)}).Load()
 	require.NoError(t, err)
 	assert.Equal(t, tmpFile, config.DNS.ConfigFile)
 }

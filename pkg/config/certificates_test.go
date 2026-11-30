@@ -37,11 +37,11 @@ func TestCertificateConfiguration(t *testing.T) {
 		{name: "explicit zero overrides default", dropins: []string{"certificates: {servingValidity: 1008h}", "certificates: {servingValidity: 0s}"}, errorContains: "certificates.servingValidity"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dropins := make([][]byte, 0, len(tc.dropins))
+			dropins := make(ConfigFileContents, 0, len(tc.dropins))
 			for _, text := range tc.dropins {
 				dropins = append(dropins, []byte(text))
 			}
-			cfg, err := getActiveConfigFromYAMLDropins(dropins)
+			cfg, err := dropins.Load()
 			if tc.errorContains != "" {
 				require.ErrorContains(t, err, tc.errorContains)
 				return
@@ -52,7 +52,7 @@ func TestCertificateConfiguration(t *testing.T) {
 			require.Equal(t, tc.forceRestart, cfg.Certificates.ForceRestartEnabled())
 			encoded, err := yaml.Marshal(map[string]Certificates{"certificates": cfg.Certificates})
 			require.NoError(t, err)
-			roundtrip, err := getActiveConfigFromYAMLDropins([][]byte{encoded})
+			roundtrip, err := (ConfigFileContents{encoded}).Load()
 			require.NoError(t, err)
 			require.Equal(t, cfg.Certificates, roundtrip.Certificates)
 		})

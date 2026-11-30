@@ -68,7 +68,8 @@ func visitChanges(before, after reflect.Value, prefix, inherited string, changed
 	typ := before.Type()
 	for i := range typ.NumField() {
 		field := typ.Field(i)
-		if !field.IsExported() || (prefix == "" && field.Name == "Warnings") {
+		// ConfigReload is consumed by the watcher, not by managed services.
+		if !field.IsExported() || (prefix == "" && (field.Name == "Warnings" || field.Name == "ConfigReload")) {
 			continue
 		}
 		name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
