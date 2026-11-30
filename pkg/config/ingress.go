@@ -132,7 +132,7 @@ type IngressConfig struct {
 	// List of IP addresses and NIC names where the router will be listening. The NIC
 	// names get translated to all their configured IPs dynamically. Defaults to the
 	// configured IPs in the host at MicroShift start.
-	ListenAddress      []string `json:"listenAddress" restart:"-"`
+	ListenAddress      []string `json:"listenAddress" restart:"microshift-loadbalancer-service-controller"`
 	ServingCertificate []byte   `json:"-"`
 	ServingKey         []byte   `json:"-"`
 

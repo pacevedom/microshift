@@ -22,20 +22,32 @@ Test Tags           restart    slow
 ${BASE_DOMAIN}          apps.example.com
 ${ALT_HTTP_PORT}        10080
 ${ALT_HTTPS_PORT}       10443
+@{LISTEN_BASELINE}       @{EMPTY}
 
 
 *** Test Cases ***
 Custom Listening IPs And Ports
-    [Documentation]    Verify configuring a specific listen address and custom HTTP/HTTPS ports
-    ...    causes the router LB to expose only that IP on the custom ports, and routes
-    ...    are reachable through those ports.
+    [Documentation]    Verify live changes to the router LB listen address and ports.
+    ...    Routes must be reachable on the new endpoints without restarting MicroShift.
     ...    OCP-73203
+
+    Wait For Router Ready
+    ${baseline_ips}=    Get LB IPs
+    Should Not Be Empty    ${baseline_ips}
+    ${baseline_http}=    Get LB Port    http
+    ${baseline_https}=    Get LB Port    https
+    VAR    @{LISTEN_BASELINE}=    ${baseline_ips}    ${baseline_http}    ${baseline_https}    scope=TEST
+    ${pid}=    MicroShift Process ID
+    Should Not Be Empty    ${pid}
 
     ${iface}    ${host_ip}=    Get First Host Interface And IP Via SSH
     ${config}=    Config Custom Listen    ${iface}    ${ALT_HTTP_PORT}    ${ALT_HTTPS_PORT}
-    Setup Router Config And Restart    ${config}
+    Drop In MicroShift Config    ${config}    10-router
 
-    Verify Custom LB Ports And IP    ${host_ip}
+    Wait Until Keyword Succeeds    90s    1s
+    ...    Verify Router LB Endpoints    ${host_ip}    ${ALT_HTTP_PORT}    ${ALT_HTTPS_PORT}
+    ${current_pid}=    MicroShift Process ID
+    Should Be Equal    ${current_pid}    ${pid}
 
     Deploy Web Server Signed
     Deploy Test Client Pod
@@ -46,7 +58,7 @@ Custom Listening IPs And Ports
     Create And Admit Four Route Types    ${HTTP_HOST}    ${EDGE_HOST}    ${PASS_HOST}    ${REEN_HOST}
     Curl Four Routes Via Custom Ports    ${host_ip}
     [Teardown]    Run Keywords
-    ...    Remove Router Config And Restart
+    ...    Restore Router Listening Configuration
     ...    AND    Cleanup Test Workloads
 
 Enable Disable Router
@@ -115,15 +127,21 @@ Negative Logging Config Validation
 
 
 *** Keywords ***
-Verify Custom LB Ports And IP
-    [Documentation]    Check the router-default LB has the expected IP and custom port numbers.
-    [Arguments]    ${host_ip}
+Restore Router Listening Configuration
+    [Documentation]    Remove the test override and wait for the original router endpoints to return live.
+    IF    not $LISTEN_BASELINE    RETURN
+    Remove Drop In MicroShift Config    10-router
+    Wait Until Keyword Succeeds    90s    1s    Verify Router LB Endpoints    @{LISTEN_BASELINE}
+
+Verify Router LB Endpoints
+    [Documentation]    Check the router-default LB advertises the expected addresses and ports.
+    [Arguments]    ${expected_ips}    ${expected_http}    ${expected_https}
     ${lb_ips}=    Get LB IPs
-    Should Be Equal As Strings    ${lb_ips}    ${host_ip}
+    Should Be Equal As Strings    ${lb_ips}    ${expected_ips}
     ${http_port}=    Get LB Port    http
-    Should Be Equal As Strings    ${http_port}    ${ALT_HTTP_PORT}
+    Should Be Equal As Strings    ${http_port}    ${expected_http}
     ${https_port}=    Get LB Port    https
-    Should Be Equal As Strings    ${https_port}    ${ALT_HTTPS_PORT}
+    Should Be Equal As Strings    ${https_port}    ${expected_https}
 
 Curl Four Routes Via Custom Ports
     [Documentation]    Curl all four route types through the custom ports.

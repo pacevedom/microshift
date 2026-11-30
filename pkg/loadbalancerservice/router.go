@@ -1,11 +1,14 @@
 package loadbalancerservice
 
 import (
+	"context"
 	"slices"
+	"time"
 
 	"github.com/openshift/microshift/pkg/config"
 	"github.com/vishvananda/netlink"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/klog/v2"
 )
 
@@ -16,45 +19,61 @@ const (
 	defaultRouterServiceAnnotationValue = "default"
 )
 
-type serviceUpdateFunction func([]string) error
-
-func defaultRouterWatch(ipAddresses, nicNames []string, ipv4, ipv6 bool, updateFunc serviceUpdateFunction, stopCh <-chan struct{}) {
+func defaultRouterWatch(ctx context.Context, ipAddresses, nicNames []string, ipv4, ipv6 bool, updateFunc func(context.Context, []string) error) {
 	updateChan := make(chan netlink.AddrUpdate)
 	doneChan := make(chan struct{})
-	for {
-		ips, err := defaultRouterListenAddresses(ipAddresses, nicNames, ipv4, ipv6)
-		if err != nil {
-			klog.ErrorS(err, "unable to determine default router listening addresses")
-			continue
-		}
-		if err := updateFunc(ips); err != nil {
-			klog.ErrorS(err, "unable to update default router service status")
-			continue
+	if err := wait.PollUntilContextCancel(ctx, time.Second, true, func(ctx context.Context) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
 		}
 		if err := netlink.AddrSubscribe(updateChan, doneChan); err != nil {
 			klog.ErrorS(err, "unable to subscribe to IP address changes")
-			continue
+			return false, nil
 		}
-		break
+		return true, nil
+	}); err != nil {
+		return
 	}
-	klog.Info("Default router watcher configured, waiting on IP address changes ")
+	defer func() {
+		close(doneChan)
+		// The subscriber can be blocked delivering an update. Drain until it
+		// closes the channel after the socket shuts down.
+		for range updateChan {
+		}
+	}()
+
+	reconcile := func(ctx context.Context) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		ips, err := defaultRouterListenAddresses(ipAddresses, nicNames, ipv4, ipv6)
+		if err == nil {
+			err = updateFunc(ctx, ips)
+		}
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		if err != nil {
+			klog.ErrorS(err, "unable to reconcile default router listening addresses")
+			return false, nil
+		}
+		return true, nil
+	}
+	if err := wait.PollUntilContextCancel(ctx, time.Second, true, reconcile); err != nil {
+		return
+	}
+	klog.Info("Default router watcher configured, waiting on IP address changes")
 	for {
 		select {
-		case <-updateChan:
-			ips, err := defaultRouterListenAddresses(ipAddresses, nicNames, ipv4, ipv6)
-			if err != nil {
-				klog.Errorf("unable to determine default router listening addresses: %v", err)
-				break
-			}
-			err = updateFunc(ips)
-			if err != nil {
-				klog.Errorf("unable to update default router service status: %v", err)
-				break
-			}
-		case <-stopCh:
-			klog.Info("default router watcher stopping")
-			close(doneChan)
+		case <-ctx.Done():
 			return
+		case _, ok := <-updateChan:
+			if !ok {
+				return
+			}
+			if _, err := reconcile(ctx); err != nil {
+				return
+			}
 		}
 	}
 }

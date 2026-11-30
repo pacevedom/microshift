@@ -2,13 +2,16 @@ package loadbalancerservice
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"slices"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
@@ -37,7 +40,6 @@ type LoadbalancerServiceController struct {
 	client      *kubernetes.Clientset
 	indexer     cache.Indexer
 	queue       workqueue.TypedRateLimitingInterface[string]
-	informer    cache.SharedIndexInformer
 }
 
 var _ servicemanager.Service = &LoadbalancerServiceController{}
@@ -76,8 +78,6 @@ func (c *LoadbalancerServiceController) Dependencies() []string {
 
 func (c *LoadbalancerServiceController) Run(ctx context.Context, ready chan<- struct{}, stopped chan<- struct{}) error {
 	defer close(stopped)
-	stopCh := make(chan struct{})
-	defer close(stopCh)
 
 	restCfg, err := c.restConfig()
 	if err != nil {
@@ -91,11 +91,16 @@ func (c *LoadbalancerServiceController) Run(ctx context.Context, ready chan<- st
 	klog.Infof("Starting service controller")
 
 	factory := informers.NewSharedInformerFactory(c.client, defaultInformerResyncPeriod)
-	serviceInformer := factory.Core().V1().Services()
-	c.informer = serviceInformer.Informer()
+	defer factory.Shutdown()
+	informer := factory.Core().V1().Services().Informer()
 	c.queue = workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]())
-	c.indexer = c.informer.GetIndexer()
-	_, err = c.informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+	var workers sync.WaitGroup
+	defer func() {
+		c.queue.ShutDown()
+		workers.Wait()
+	}()
+	c.indexer = informer.GetIndexer()
+	_, err = informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			key, err := cache.MetaNamespaceKeyFunc(obj)
 			if err == nil {
@@ -119,15 +124,15 @@ func (c *LoadbalancerServiceController) Run(ctx context.Context, ready chan<- st
 		return fmt.Errorf("failed to initialize informer event handlers: %w", err)
 	}
 
-	factory.Start(stopCh)
-
-	if !cache.WaitForCacheSync(stopCh, c.informer.HasSynced) {
-		return fmt.Errorf("timed out waiting for caches to sync")
+	factory.StartWithContext(ctx)
+	if !cache.WaitForCacheSync(ctx.Done(), informer.HasSynced) {
+		return ctx.Err()
 	}
 
-	go wait.Until(c.runWorker, time.Second, stopCh)
-
-	go defaultRouterWatch(c.IPAddresses, c.NICNames, c.Ipv4, c.Ipv6, c.updateDefaultRouterServiceStatus, stopCh)
+	workers.Go(func() { c.runWorker(ctx) })
+	workers.Go(func() {
+		defaultRouterWatch(ctx, c.IPAddresses, c.NICNames, c.Ipv4, c.Ipv6, c.updateDefaultRouterServiceStatus)
+	})
 
 	close(ready)
 
@@ -136,19 +141,22 @@ func (c *LoadbalancerServiceController) Run(ctx context.Context, ready chan<- st
 	return ctx.Err()
 }
 
-func (c *LoadbalancerServiceController) runWorker() {
-	for c.processNextItem() {
+func (c *LoadbalancerServiceController) runWorker(ctx context.Context) {
+	for ctx.Err() == nil && c.processNextItem(ctx) {
 	}
 }
 
-func (c *LoadbalancerServiceController) processNextItem() bool {
+func (c *LoadbalancerServiceController) processNextItem(ctx context.Context) bool {
 	key, quit := c.queue.Get()
 	if quit {
 		return false
 	}
 	defer c.queue.Done(key)
 
-	err := c.updateServiceStatus(key)
+	err := c.updateServiceStatus(ctx, key)
+	if ctx.Err() != nil {
+		return false
+	}
 	c.handleErr(err, key)
 	return true
 }
@@ -167,7 +175,7 @@ func (c *LoadbalancerServiceController) handleErr(err error, key string) {
 	c.queue.AddRateLimited(key)
 }
 
-func (c *LoadbalancerServiceController) updateServiceStatus(key string) error {
+func (c *LoadbalancerServiceController) updateServiceStatus(ctx context.Context, key string) error {
 	obj, exists, err := c.indexer.GetByKey(key)
 	if err != nil {
 		klog.Errorf("Fetching service object with key %s from store failed with %v", key, err)
@@ -187,7 +195,7 @@ func (c *LoadbalancerServiceController) updateServiceStatus(key string) error {
 		if err != nil {
 			return err
 		}
-		err = c.patchStatus(svc, newStatus)
+		err = c.patchStatus(ctx, svc, newStatus)
 		if err != nil {
 			return err
 		}
@@ -223,40 +231,53 @@ func (c *LoadbalancerServiceController) getNewStatus(svc *corev1.Service) (*core
 	return newStatus, nil
 }
 
-func (c *LoadbalancerServiceController) patchStatus(svc *corev1.Service, newStatus *corev1.LoadBalancerStatus) error {
+func (c *LoadbalancerServiceController) patchStatus(ctx context.Context, svc *corev1.Service, newStatus *corev1.LoadBalancerStatus) error {
 	if helpers.LoadBalancerStatusEqual(&svc.Status.LoadBalancer, newStatus) {
 		return nil
 	}
-	updated := svc.DeepCopy()
-	updated.Status.LoadBalancer = *newStatus
-	_, err := helpers.PatchService(c.client.CoreV1(), svc, updated)
+	// Patch only the ingress list. The version precondition makes a delayed
+	// request conflict rather than overwrite a newer controller's status.
+	var patch struct {
+		Metadata struct {
+			ResourceVersion string `json:"resourceVersion"`
+		} `json:"metadata"`
+		Status struct {
+			LoadBalancer struct {
+				Ingress []corev1.LoadBalancerIngress `json:"ingress"`
+			} `json:"loadBalancer"`
+		} `json:"status"`
+	}
+	patch.Metadata.ResourceVersion = svc.ResourceVersion
+	patch.Status.LoadBalancer.Ingress = newStatus.Ingress
+	data, err := json.Marshal(patch)
+	if err != nil {
+		return err
+	}
+	_, err = c.client.CoreV1().Services(svc.Namespace).Patch(ctx, svc.Name, types.MergePatchType, data, metav1.PatchOptions{}, "status")
 
 	return err
 }
 
-func (c *LoadbalancerServiceController) updateDefaultRouterServiceStatus(ips []string) error {
-	return wait.PollUntilContextTimeout(context.Background(), time.Second, time.Minute, true, func(ctx context.Context) (bool, error) {
+func (c *LoadbalancerServiceController) updateDefaultRouterServiceStatus(ctx context.Context, ips []string) error {
+	return wait.PollUntilContextTimeout(ctx, time.Second, time.Minute, true, func(ctx context.Context) (bool, error) {
 		svc, err := c.client.CoreV1().Services(defaultRouterServiceNamespace).Get(ctx, defaultRouterServiceName, metav1.GetOptions{})
 		if err != nil {
 			return false, err
 		}
-		newStatus := &corev1.LoadBalancerStatus{}
-		for _, ip := range ips {
-			newStatus.Ingress = append(newStatus.Ingress, corev1.LoadBalancerIngress{
-				IP: ip,
-			})
-		}
-
-		equal := slices.EqualFunc(svc.Status.LoadBalancer.Ingress, newStatus.Ingress, func(oldIP, newIP corev1.LoadBalancerIngress) bool {
-			return oldIP.IP == newIP.IP
-		})
-		if equal {
+		if slices.EqualFunc(svc.Status.LoadBalancer.Ingress, ips, func(oldIP corev1.LoadBalancerIngress, ip string) bool {
+			return oldIP.IP == ip
+		}) {
 			return true, nil
 		}
+		newStatus := &corev1.LoadBalancerStatus{Ingress: make([]corev1.LoadBalancerIngress, len(ips))}
+		for i, ip := range ips {
+			newStatus.Ingress[i].IP = ip
+		}
 		klog.Infof("Updating default router service status: %v", ips)
-		err = c.patchStatus(svc, newStatus)
-		if err != nil {
-			klog.ErrorS(err, "Unable to patch default router service")
+		if err := c.patchStatus(ctx, svc, newStatus); err != nil {
+			if ctx.Err() == nil {
+				klog.ErrorS(err, "Unable to patch default router service")
+			}
 			return false, nil
 		}
 		return true, nil

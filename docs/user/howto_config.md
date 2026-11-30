@@ -714,7 +714,8 @@ The following changes can be applied without restarting the MicroShift process:
   Corefile. It does not modify a custom Corefile.
 - `etcd.memoryLimitMB` recreates the etcd scope under systemd, briefly
   interrupting access to API storage.
-- `ingress` updates the router configuration, except `ingress.listenAddress`.
+- `ingress` updates the router configuration. Changing `ingress.listenAddress`
+  updates the addresses advertised by the default router's LoadBalancer Service.
   Setting `ingress.status` to `Removed` deletes the router resources. Wait for
   the `openshift-ingress` namespace to disappear before setting it to `Managed`.
 - `kubelet` reloads the kubelet configuration.
