@@ -75,6 +75,21 @@ No Extension
     [Documentation]    Root file Kustomization
     ConfigMap Path Should Match    ${NOEXT_NAMESPACE}    ${NOEXT_PATH}
 
+Apply New Kustomization And Update It Live
+    [Documentation]    Apply manifests added after startup, without pruning objects omitted by a later version.
+    ${ns}=    Create Random Namespace
+    VAR    ${manifest_dir}    /etc/microshift/manifests.d/${ns}
+    TRY
+        Write Manifests    ${manifest_dir}    ${ns}    kustomization.yaml
+        ConfigMap Path Should Match    ${ns}    ${manifest_dir}
+        Replace Live Kustomization    ${manifest_dir}    ${ns}
+        Wait Until Keyword Succeeds    30s    1s    Generated ConfigMap Should Be Applied    ${ns}
+        ConfigMap Path Should Match    ${ns}    ${manifest_dir}
+    FINALLY
+        Remove Manifest Directory    ${manifest_dir}
+        Run With Kubeconfig    oc delete namespace ${ns}
+    END
+
 
 *** Keywords ***
 Setup Suite    # robocop: off=too-long-keyword
@@ -215,6 +230,25 @@ Write Manifests
     ...    \ \ path: ${manifest_dir}
     ...
     Upload String To File    ${configmap}    ${manifest_dir}/configmap.yaml
+
+Replace Live Kustomization
+    [Documentation]    Replace the original ConfigMap input with a new generator input.
+    [Arguments]    ${manifest_dir}    ${namespace}
+    Upload String To File    live data    ${manifest_dir}/value.txt
+    ${kustomization}=    Catenate    SEPARATOR=\n
+    ...    namespace: ${namespace}
+    ...    generatorOptions: {disableNameSuffixHash: true}
+    ...    configMapGenerator:
+    ...    - name: generated-configmap
+    ...    \ \ files: [value.txt]
+    Upload String To File    ${kustomization}    ${manifest_dir}/kustomization.yaml
+    Command Should Work    rm ${manifest_dir}/configmap.yaml
+
+Generated ConfigMap Should Be Applied
+    [Documentation]    The live apply reads the new non-YAML input.
+    [Arguments]    ${namespace}
+    ${configmap}=    Oc Get    configmap    ${namespace}    generated-configmap
+    Should Be Equal    ${configmap.data}[value.txt]    live data
 
 ConfigMap Path Should Match
     [Documentation]    Ensure the config map path value matches the manifest dir

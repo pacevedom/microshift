@@ -350,7 +350,7 @@ func RunMicroshift(cfg *config.Config) error {
 
 	var serviceErr error
 	var orderedStop bool
-	var stopReload context.CancelFunc
+	var stopPostStartup context.CancelFunc
 	var reloadStopped <-chan struct{}
 
 	select {
@@ -366,8 +366,10 @@ func RunMicroshift(cfg *config.Config) error {
 			klog.Info("service does not support sd_notify readiness messages")
 		}
 
-		// After MicroShift's core becomes ready, run the kustomizer (delete and/or apply manifests).
-		kustomize.NewKustomizer(cfg).RunStandalone(runCtx)
+		postStartupCtx, cancel := context.WithCancel(runCtx)
+		stopPostStartup = cancel
+		// Process startup deletions and applies, then watch for live applies.
+		kustomize.NewKustomizer(cfg).RunStandalone(postStartupCtx)
 
 		// Provision certs for optional components after kustomize creates their namespaces.
 		// Runs concurrently because it polls for the namespace created by kustomize.
@@ -384,13 +386,11 @@ func RunMicroshift(cfg *config.Config) error {
 			}
 		}()
 
-		reloadCtx, cancel := context.WithCancel(runCtx)
-		stopReload = cancel
 		done := make(chan struct{})
 		reloadStopped = done
 		go func() {
 			defer close(done)
-			if err := configreload.Run(reloadCtx, cfg, m.RestartServices); err != nil && reloadCtx.Err() == nil {
+			if err := configreload.Run(postStartupCtx, cfg, m.RestartServices); err != nil && postStartupCtx.Err() == nil {
 				klog.ErrorS(err, "MicroShift configuration watch stopped")
 			}
 		}()
@@ -425,9 +425,10 @@ func RunMicroshift(cfg *config.Config) error {
 	shutdownCtx, cancelShutdown := context.WithDeadline(context.Background(), microshiftStop.Add(gracefulShutdownTimeout*time.Second))
 	defer cancelShutdown()
 
-	// Release any in-progress reload before asking the manager to stop in order.
-	if stopReload != nil {
-		stopReload()
+	// Stop watching for manifest changes and release any in-progress config
+	// reload before asking the manager to stop in order.
+	if stopPostStartup != nil {
+		stopPostStartup()
 		select {
 		case <-reloadStopped:
 		case <-shutdownCtx.Done():

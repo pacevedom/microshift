@@ -2,7 +2,6 @@ package kustomize
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -37,21 +36,31 @@ func NewKustomizer(cfg *config.Config) *Kustomizer {
 	}
 }
 
-func (s *Kustomizer) Name() string           { return "kustomizer" }
-func (s *Kustomizer) Dependencies() []string { return []string{"kube-apiserver"} }
-
 func (s *Kustomizer) RunStandalone(ctx context.Context) {
-	ready, stopped := make(chan struct{}), make(chan struct{})
 	go func() {
-		if err := s.Run(ctx, ready, stopped); err != nil && !errors.Is(err, context.Canceled) {
+		if err := s.run(ctx); err != nil && ctx.Err() == nil {
 			klog.Errorf("Kustomizer failed: %v", err)
 		}
 	}()
 }
 
-func (s *Kustomizer) Run(ctx context.Context, ready chan<- struct{}, stopped chan<- struct{}) error {
-	defer close(stopped)
-	defer close(ready)
+func (s *Kustomizer) run(ctx context.Context) error {
+	paths := s.cfg.Manifests.KustomizePaths
+	if len(paths) == 0 {
+		return nil
+	}
+
+	// Watch before the initial pass so writes during startup queue a live apply.
+	watchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	changes := make(chan struct{}, 1)
+	watchDone := make(chan error, 1)
+	w, watchErr := openManifestWatch(paths)
+	if watchErr != nil {
+		klog.ErrorS(watchErr, "Could not watch Kustomize manifests; only applying at startup")
+	} else {
+		go func() { watchDone <- w.run(watchCtx, paths, changes) }()
+	}
 
 	kustomizationPaths, err := s.cfg.Manifests.GetKustomizationPaths()
 	if err != nil {
@@ -70,7 +79,64 @@ func (s *Kustomizer) Run(ctx context.Context, ready chan<- struct{}, stopped cha
 		s.handleKustomizationPath(ctx, path, "Applying", applyKustomization)
 	}
 
-	return ctx.Err()
+	if watchErr != nil {
+		return ctx.Err()
+	}
+	return s.applyChanges(ctx, changes, watchDone)
+}
+
+func (s *Kustomizer) applyChanges(ctx context.Context, changes <-chan struct{}, watchDone <-chan error) error {
+	var retry *time.Timer
+	defer func() {
+		if retry != nil {
+			retry.Stop()
+		}
+	}()
+	var retryC <-chan time.Time
+	var retryUntil time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case err := <-watchDone:
+			return err
+		case <-changes:
+			retryUntil = time.Now().Add(retryTimeout)
+		case <-retryC:
+		}
+		if retry != nil {
+			retry.Stop()
+			retryC = nil
+		}
+		if s.applyLive(ctx) && ctx.Err() == nil && time.Now().Before(retryUntil) {
+			if retry == nil {
+				retry = time.NewTimer(retryInterval)
+			} else {
+				retry.Reset(retryInterval)
+			}
+			retryC = retry.C
+		}
+	}
+}
+
+// Do not replay startup deletions. Reapply in configured order so overlays
+// still win, even when the change was in an earlier kustomization.
+func (s *Kustomizer) applyLive(ctx context.Context) (failed bool) {
+	paths, err := s.cfg.Manifests.GetKustomizationPaths()
+	if err != nil {
+		klog.ErrorS(err, "Could not discover Kustomize manifests for live apply")
+		return true
+	}
+	for _, path := range paths {
+		if ctx.Err() != nil {
+			break
+		}
+		if err := applyKustomization(path, s.kubeconfig); err != nil {
+			klog.ErrorS(err, "Live Kustomize apply failed", "path", path)
+			failed = true
+		}
+	}
+	return failed
 }
 
 func (s *Kustomizer) handleKustomizationPath(ctx context.Context, path string, verb string, actionFunc func(string, string) error) {

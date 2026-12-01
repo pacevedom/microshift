@@ -401,6 +401,15 @@ Please note that values close to the floor may be more likely to impact etcd per
 
 MicroShift leverages `kustomize` for Kubernetes-native templating and declarative management of resource objects. Upon start-up, it searches `/etc/microshift/manifests`, `/etc/microshift/manifests.d/*`, `/usr/lib/microshift/manifests`, and `/usr/lib/microshift/manifests.d/*` directories for a `kustomization.yaml`, `kustomization.yml`, or `Kustomization` file. If it finds one, it automatically runs `kubectl apply -k` command to apply that manifest.
 
+While MicroShift is running, changes to local files under the configured paths
+trigger another apply, including new application directories that match a
+configured glob. A new file is only applied if it is a Kustomize input. Update
+`kustomization.yaml` if needed to include it.
+
+Removing a file or directory does not delete Kubernetes objects. Explicit
+`delete/` kustomizations are processed only at startup. Changes to the
+`manifests.kustomizePaths` setting itself also take effect at startup.
+
 Loading from multiple directories allows you to manage MicroShift workloads more flexibly. Different workloads can be independent of each other, instead of having to be loaded from a merged set of inputs.
 
 | Location                          | Intent |
