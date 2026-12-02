@@ -708,6 +708,18 @@ disk with the last successfully applied configuration, without replaying
 intermediate edits. Changing only the switch restarts no services.
 The YAML still needs to be readable so MicroShift can determine the switch.
 
+If a restart attempt fails but MicroShift restores the previous configuration
+(`recovery: restored`), live reload pauses even if it is still enabled on disk.
+Fix or revert the failed edit and set `configReload.enabled: false`. Wait for
+the MicroShift journal to confirm the disabled setting was observed, then set
+it to `true` or remove the disabling override. MicroShift does not revert the
+files on disk.
+
+If recovery fails (`restore-failed`), the switch cannot resume live reload.
+Fix or revert the configuration on disk before restarting MicroShift.
+A failure that leaves the running configuration `unchanged` does not pause
+live reload.
+
 A MicroShift process start still loads and validates the full configuration
 even if live reload is paused.
 

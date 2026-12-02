@@ -9,6 +9,7 @@ import (
 	"slices"
 
 	"github.com/openshift/microshift/pkg/config"
+	"github.com/openshift/microshift/pkg/servicemanager"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/klog/v2"
@@ -46,6 +47,14 @@ func Run(ctx context.Context, applied *config.Config, restart RestartFunc) error
 	return r.run(ctx)
 }
 
+type reloadHold uint8
+
+const (
+	noReloadHold reloadHold = iota
+	reloadHoldUntilDisabled
+	reloadHoldUntilRestart
+)
+
 type reloader struct {
 	mainFile  string
 	dropInDir string
@@ -55,6 +64,7 @@ type reloader struct {
 
 	observed config.ConfigFileContents
 	checked  bool
+	hold     reloadHold
 }
 
 func (r *reloader) run(ctx context.Context) error {
@@ -76,7 +86,7 @@ func (r *reloader) run(ctx context.Context) error {
 }
 
 func (r *reloader) reload(ctx context.Context) {
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || r.hold == reloadHoldUntilRestart {
 		return
 	}
 	files, err := config.ReadConfigFiles(r.mainFile, r.dropInDir)
@@ -89,6 +99,15 @@ func (r *reloader) reload(ctx context.Context) {
 	}
 	r.observed, r.checked = files, true
 	candidate, err := files.LoadForReload()
+	if r.hold == reloadHoldUntilDisabled {
+		// An observed disabled config acknowledges the recovery. The normal
+		// switch still prevents any application until live reload is enabled.
+		if err == nil && candidate == nil {
+			r.hold = noReloadHold
+			klog.InfoS("MicroShift observed configReload.enabled=false after recovery; live config reload can now be re-enabled")
+		}
+		return
+	}
 	if err != nil {
 		detail := "candidate failed loading or validation; run microshift show-config for details"
 		klog.ErrorS(nil, "MicroShift config reload rejected: "+detail)
@@ -133,6 +152,16 @@ func (r *reloader) reload(ctx context.Context) {
 			return
 		}
 		klog.ErrorS(err, "MicroShift config reload failed", "fields", plan.fields, "services", plan.services)
+		if failure, ok := errors.AsType[*servicemanager.RestartError](err); ok {
+			switch failure.Recovery {
+			case "restored":
+				r.hold = reloadHoldUntilDisabled
+				klog.InfoS("MicroShift live config reload paused after recovery; set configReload.enabled to false before re-enabling")
+			case "restore-failed":
+				r.hold = reloadHoldUntilRestart
+				klog.InfoS("MicroShift live config reload blocked until MicroShift restarts")
+			}
+		}
 		if r.events != nil && ctx.Err() == nil {
 			r.events.publishFailure(ctx, reloadID, plan, err)
 		}

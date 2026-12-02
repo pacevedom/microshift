@@ -292,6 +292,72 @@ func TestReloadPauseAndResume(t *testing.T) {
 	eventReasons("ConfigReloadRejected", "ConfigReloadDetected", "ConfigReloadApplied", "ConfigReloadDetected", "ConfigReloadApplied")
 }
 
+func TestReloadAfterRestartFailure(t *testing.T) {
+	for _, tc := range []struct {
+		recovery     string
+		whileEnabled [][2]int
+		afterResume  [][2]int
+	}{
+		{
+			recovery:     "unchanged",
+			whileEnabled: [][2]int{{20, 25}, {20, 30}},
+			afterResume:  [][2]int{{20, 25}, {20, 30}, {30, 35}},
+		},
+		{
+			recovery:     "restored",
+			whileEnabled: [][2]int{{20, 25}},
+			afterResume:  [][2]int{{20, 25}, {20, 35}},
+		},
+		{
+			recovery:     "restore-failed",
+			whileEnabled: [][2]int{{20, 25}},
+			afterResume:  [][2]int{{20, 25}},
+		},
+	} {
+		t.Run(tc.recovery, func(t *testing.T) {
+			dir := t.TempDir()
+			mainFile := filepath.Join(dir, "config.yaml")
+			dropInDir := filepath.Join(dir, "config.d")
+			require.NoError(t, os.Mkdir(dropInDir, 0700))
+			switchFile := filepath.Join(dropInDir, "90-reload.yaml")
+			audit := func(maxFiles int) string {
+				return fmt.Sprintf("apiServer: {auditLog: {maxFiles: %d}}\n", maxFiles)
+			}
+			boot, err := (config.ConfigFileContents{[]byte(audit(20))}).Load()
+			require.NoError(t, err)
+			var attempts [][2]int
+			r := reloader{
+				mainFile:  mainFile,
+				dropInDir: dropInDir,
+				applied:   boot,
+				restart: func(_ context.Context, previous, candidate *config.Config, _ ...string) error {
+					attempts = append(attempts, [2]int{previous.ApiServer.AuditLog.MaxFiles, candidate.ApiServer.AuditLog.MaxFiles})
+					if len(attempts) == 1 {
+						return &servicemanager.RestartError{Recovery: tc.recovery, Err: errors.New("reload failed")}
+					}
+					return nil
+				},
+			}
+			writeConfig(t, mainFile, audit(25))
+			r.reload(t.Context())
+			require.Equal(t, [][2]int{{20, 25}}, attempts)
+
+			writeConfig(t, mainFile, audit(30))
+			r.reload(t.Context())
+			require.Equal(t, tc.whileEnabled, attempts)
+
+			writeConfig(t, switchFile, "configReload: {enabled: false}\n")
+			writeConfig(t, mainFile, audit(35))
+			r.reload(t.Context())
+			require.Equal(t, tc.whileEnabled, attempts)
+
+			require.NoError(t, os.Remove(switchFile))
+			r.reload(t.Context())
+			require.Equal(t, tc.afterResume, attempts)
+		})
+	}
+}
+
 func TestReloadEvents(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
