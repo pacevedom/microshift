@@ -115,11 +115,18 @@ func RetryGet(ctx context.Context, url, additionalCAPath string) int {
 				},
 			},
 		}
-		resp, err := c.Get(url)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return false, err
+		}
+		resp, err := c.Do(req)
 		if err != nil {
 			return false, nil
 		}
 		defer func() { _ = resp.Body.Close() }()
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 		status = resp.StatusCode
 		return true, nil
 	})
@@ -132,21 +139,20 @@ func RetryGet(ctx context.Context, url, additionalCAPath string) int {
 }
 
 func RetryTCPConnection(ctx context.Context, host string, port string) bool {
-	status := false
+	dialer := tcpnet.Dialer{Timeout: time.Second}
+	address := tcpnet.JoinHostPort(host, port)
 	err := wait.PollUntilContextTimeout(ctx, time.Second, 120*time.Second, true, func(ctx context.Context) (bool, error) {
-		timeout := time.Second
-		_, err := tcpnet.DialTimeout("tcp", tcpnet.JoinHostPort(host, port), timeout)
-
-		if err == nil {
-			status = true
-			return true, nil
+		conn, err := dialer.DialContext(ctx, "tcp", address)
+		if err != nil {
+			return false, nil
 		}
-		return false, nil
+		_ = conn.Close()
+		return true, nil
 	})
 	if err != nil && err == context.DeadlineExceeded {
 		klog.Warningf("Endpoint is not returning any status code")
 	}
-	return status
+	return err == nil
 }
 
 func AddToNoProxyEnv(additionalEntries ...string) error {

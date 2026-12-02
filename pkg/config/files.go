@@ -50,7 +50,7 @@ func (e *ValidationError) Unwrap() error {
 	return e.err
 }
 
-func (f ConfigFileContents) load(forReload bool) (*Config, error) {
+func (f ConfigFileContents) merge() ([]byte, error) {
 	var mergedUserConfigPatch []byte
 
 	// Convert YAMLs to JSONs and merge them together to get a single configuration from the user.
@@ -74,6 +74,14 @@ func (f ConfigFileContents) load(forReload bool) (*Config, error) {
 			return nil, fmt.Errorf("failed to merge dropin (%q) into the config patch (%q): %w", string(jsonDropin), string(mergedUserConfigPatch), err)
 		}
 		mergedUserConfigPatch = patched
+	}
+	return mergedUserConfigPatch, nil
+}
+
+func (f ConfigFileContents) load(forReload bool) (*Config, error) {
+	mergedUserConfigPatch, err := f.merge()
+	if err != nil {
+		return nil, err
 	}
 
 	if forReload && len(mergedUserConfigPatch) != 0 {

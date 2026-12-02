@@ -9,7 +9,6 @@ import (
 	"math"
 	"net"
 	"net/url"
-	"os"
 	"os/exec"
 	"slices"
 	"strings"
@@ -52,10 +51,10 @@ type Config struct {
 	ApiServer ApiServer     `json:"apiServer"`
 	Etcd      EtcdConfig    `json:"etcd"`
 	Debugging Debugging     `json:"debugging"`
-	Manifests Manifests     `json:"manifests"`
-	Ingress   IngressConfig `json:"ingress"`
+	Manifests Manifests     `json:"manifests" restart:""`
+	Ingress   IngressConfig `json:"ingress" restart:"infrastructure-services-manager"`
 	Storage   Storage       `json:"storage"`
-	Telemetry Telemetry     `json:"telemetry"`
+	Telemetry Telemetry     `json:"telemetry" restart:"telemetry-manager"`
 	// Settings specified in this section are transferred as-is into the Kubelet config,
 	// except imageCredentialProviderConfigPath and imageCredentialProviderBinDir, which
 	// enable the kubelet image credential provider and are applied as kubelet startup
@@ -64,11 +63,13 @@ type Config struct {
 	// configuration files kubelet reads, and the declared provider binaries. The
 	// provider configuration is also validated the way kubelet validates it.
 	// +kubebuilder:validation:Schemaless
-	Kubelet map[string]any `json:"kubelet"`
+	Kubelet map[string]any `json:"kubelet" restart:"kubelet"`
 
-	GenericDevicePlugin GenericDevicePlugin `json:"genericDevicePlugin"`
+	GenericDevicePlugin GenericDevicePlugin `json:"genericDevicePlugin" restart:"generic-device-plugin"`
 
 	C2CC C2CC `json:"clusterToCluster"`
+
+	ConfigReload ConfigReload `json:"configReload"`
 
 	// Internal-only fields
 	userSettings *Config `json:"-"` // the values read from the config file
@@ -78,6 +79,14 @@ type Config struct {
 	Warnings []string `json:"-"` // Warnings that should not prevent the service from starting.
 
 	Certificates Certificates `json:"certificates"`
+}
+
+// ConfigReload controls whether MicroShift applies config file changes at runtime.
+type ConfigReload struct {
+	// Enabled allows supported configuration changes to be applied without restarting MicroShift.
+	// Defaults to true. Files are still watched when disabled, so this setting can be changed live.
+	// +kubebuilder:default=true
+	Enabled *bool `json:"enabled,omitempty"`
 }
 
 // NewDefault creates a new Config struct populated with the
@@ -105,19 +114,16 @@ func (c *Config) fillDefaults() error {
 	if err != nil {
 		return fmt.Errorf("failed to get all hostnames: %v", err)
 	}
-	hostname, err := os.Hostname()
-	if err != nil {
-		return fmt.Errorf("failed to get hostname %v", err)
-	}
-	nodeIP, err := util.GetHostIP("")
-	if err != nil {
-		return fmt.Errorf("failed to get host IP: %v", err)
+	var node Node
+	if err := node.setIdentityDefaults(); err != nil {
+		return err
 	}
 
 	c.Debugging = Debugging{
 		LogLevel: "Normal",
 	}
 	c.Certificates = certificateDefaults()
+	c.ConfigReload.Enabled = ptr.To(true)
 	c.ApiServer = ApiServer{
 		SubjectAltNames: subjectAltNames,
 		URL:             "https://localhost:6443",
@@ -139,10 +145,7 @@ func (c *Config) fillDefaults() error {
 			Disabled: []string{},
 		},
 	}
-	c.Node = Node{
-		HostnameOverride: hostname,
-		NodeIP:           nodeIP,
-	}
+	c.Node = node
 
 	c.Network = Network{
 		ServiceNodePortRange: "30000-32767",
@@ -150,13 +153,7 @@ func (c *Config) fillDefaults() error {
 			Status: MultusDisabled,
 		},
 	}
-	c.Etcd = EtcdConfig{
-		MemoryLimitMB:           0,
-		QuotaBackendBytes:       8 * 1024 * 1024 * 1024,
-		MinDefragBytes:          100 * 1024 * 1024,
-		MaxFragmentedPercentage: 45,
-		DefragCheckFreq:         5 * time.Minute,
-	}
+	c.Etcd = defaultEtcdConfig()
 	c.Manifests = Manifests{
 		KustomizePaths: []string{
 			defaultManifestDirLib,
@@ -221,6 +218,9 @@ func (c *Config) fillDefaults() error {
 // (usually the defaults).
 func (c *Config) incorporateUserSettings(u *Config) {
 	c.userSettings = u
+	if u.ConfigReload.Enabled != nil {
+		c.ConfigReload.Enabled = ptr.To(*u.ConfigReload.Enabled)
+	}
 	if u.Certificates.ForceRestartOnExpirationImminent != nil {
 		c.Certificates.ForceRestartOnExpirationImminent = ptr.To(*u.Certificates.ForceRestartOnExpirationImminent)
 	}
@@ -619,8 +619,8 @@ func (c *Config) validate() error {
 		}
 	}
 
-	if !isValidIPAddress(c.Node.NodeIP) {
-		return fmt.Errorf("error validating node.nodeIP (%q)", c.Node.NodeIP)
+	if err := validateNodeIP(c.Node.NodeIP); err != nil {
+		return err
 	}
 
 	if err := validateNetworkStack(c); err != nil {
@@ -737,7 +737,7 @@ func (c *Config) validate() error {
 	}
 
 	if err := c.ApiServer.TLS.Validate(); err != nil {
-		return fmt.Errorf("error validating apiServer.tls: %v", err)
+		return fmt.Errorf("error validating apiServer.tls: %w", err)
 	}
 
 	if err := c.Telemetry.validate(); err != nil {

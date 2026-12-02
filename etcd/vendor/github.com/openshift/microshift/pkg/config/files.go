@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -9,7 +10,7 @@ import (
 	"strings"
 
 	jsonpatch "github.com/evanphx/json-patch"
-	"github.com/openshift/microshift/pkg/util"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/yaml"
 )
 
@@ -20,11 +21,40 @@ const (
 	ConfigDropInDir = "/etc/microshift/config.d"
 )
 
-func getActiveConfigFromYAMLDropins(yamlDropins [][]byte) (*Config, error) {
+// ConfigFileContents is an ordered snapshot of the main config and its YAML
+// drop-ins. Load uses this snapshot without reading the config files again.
+type ConfigFileContents [][]byte
+
+// Load merges, defaults, and validates the configuration in the snapshot.
+func (f ConfigFileContents) Load() (*Config, error) {
+	return f.load(false)
+}
+
+// LoadForReload merges the snapshot and checks the live reload switch before
+// loading or validating any other setting. It returns (nil, nil) when paused.
+func (f ConfigFileContents) LoadForReload() (*Config, error) {
+	return f.load(true)
+}
+
+// ValidationError reports a failure from validating the merged configuration,
+// rather than reading, decoding, merging, or computing configuration values.
+type ValidationError struct {
+	err error
+}
+
+func (e *ValidationError) Error() string {
+	return "invalid configuration: " + e.err.Error()
+}
+
+func (e *ValidationError) Unwrap() error {
+	return e.err
+}
+
+func (f ConfigFileContents) merge() ([]byte, error) {
 	var mergedUserConfigPatch []byte
 
 	// Convert YAMLs to JSONs and merge them together to get a single configuration from the user.
-	for _, dropin := range yamlDropins {
+	for _, dropin := range f {
 		if strings.TrimSpace(string(dropin)) == "" {
 			continue
 		}
@@ -45,6 +75,26 @@ func getActiveConfigFromYAMLDropins(yamlDropins [][]byte) (*Config, error) {
 		}
 		mergedUserConfigPatch = patched
 	}
+	return mergedUserConfigPatch, nil
+}
+
+func (f ConfigFileContents) load(forReload bool) (*Config, error) {
+	mergedUserConfigPatch, err := f.merge()
+	if err != nil {
+		return nil, err
+	}
+
+	if forReload && len(mergedUserConfigPatch) != 0 {
+		var control struct {
+			ConfigReload ConfigReload `json:"configReload"`
+		}
+		if err := json.Unmarshal(mergedUserConfigPatch, &control); err != nil {
+			return nil, fmt.Errorf("failed to read config reload settings: %w", err)
+		}
+		if !ptr.Deref(control.ConfigReload.Enabled, true) {
+			return nil, nil
+		}
+	}
 
 	cfg := &Config{}
 	if err := cfg.fillDefaults(); err != nil {
@@ -64,39 +114,29 @@ func getActiveConfigFromYAMLDropins(yamlDropins [][]byte) (*Config, error) {
 	}
 
 	if err := cfg.validate(); err != nil {
-		return nil, fmt.Errorf("invalid configuration: %w", err)
+		return nil, &ValidationError{err: err}
 	}
 
 	return cfg, nil
 }
 
-// collectUserProvidedConfigs loads all the user provided yaml config files:
-// - main MicroShift config (/etc/microshift/config.yaml), and
-// - YAML files from config drop-in directory (/etc/microshift/config.d)
-func collectUserProvidedConfigs() ([][]byte, error) {
-	dropins := [][]byte{}
-
-	if exists, err := util.PathExists(ConfigFile); err != nil {
-		return nil, err
-	} else if exists {
-		contents, err := os.ReadFile(ConfigFile)
-		if err != nil {
-			return nil, fmt.Errorf("error reading config file %q: %v", ConfigFile, err)
-		}
+// ReadConfigFiles reads the optional main file, then all YAML files under the
+// optional drop-in directory in lexical walk order.
+func ReadConfigFiles(mainFile, dropInDir string) (ConfigFileContents, error) {
+	var dropins ConfigFileContents
+	contents, err := os.ReadFile(mainFile)
+	switch {
+	case err == nil:
 		dropins = append(dropins, contents)
+	case !errors.Is(err, fs.ErrNotExist):
+		return nil, fmt.Errorf("error reading config file %q: %w", mainFile, err)
 	}
 
-	dropInDirExists, err := util.PathExistsAndIsNotEmpty(ConfigDropInDir)
-	if err != nil {
-		return nil, err
-	}
-
-	if !dropInDirExists {
-		return dropins, nil
-	}
-
-	err = filepath.WalkDir(ConfigDropInDir, func(path string, info fs.DirEntry, err error) error {
+	err = filepath.WalkDir(dropInDir, func(path string, info fs.DirEntry, err error) error {
 		if err != nil {
+			if path == dropInDir && errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
 			return err
 		}
 		if !info.IsDir() && filepath.Ext(info.Name()) == ".yaml" {
@@ -109,7 +149,7 @@ func collectUserProvidedConfigs() ([][]byte, error) {
 		return nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("failed to walk the config drop-in dir %q: %w", ConfigDropInDir, err)
+		return nil, fmt.Errorf("failed to walk the config drop-in dir %q: %w", dropInDir, err)
 	}
 
 	return dropins, nil
@@ -118,10 +158,10 @@ func collectUserProvidedConfigs() ([][]byte, error) {
 // ActiveConfig returns the active configuration which is default config with overrides
 // from user provided config files.
 func ActiveConfig() (*Config, error) {
-	dropins, err := collectUserProvidedConfigs()
+	dropins, err := ReadConfigFiles(ConfigFile, ConfigDropInDir)
 	if err != nil {
 		return nil, err
 	}
 
-	return getActiveConfigFromYAMLDropins(dropins)
+	return dropins.Load()
 }

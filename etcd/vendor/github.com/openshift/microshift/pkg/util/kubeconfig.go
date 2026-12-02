@@ -29,6 +29,11 @@ func KubeConfigWithClientCerts(
 	clientCertPEM []byte,
 	clientKeyPEM []byte,
 ) error {
+	return clientcmd.WriteToFile(ClientCertificateKubeconfig(clusterURL, clusterTrustBundle, clientCertPEM, clientKeyPEM), path)
+}
+
+// ClientCertificateKubeconfig renders an embedded-client-certificate kubeconfig without writing files.
+func ClientCertificateKubeconfig(clusterURL string, clusterTrustBundle, clientCertPEM, clientKeyPEM []byte) clientcmdapi.Config {
 	const microshiftName = "microshift"
 
 	cluster := clientcmdapi.NewCluster()
@@ -47,12 +52,10 @@ func KubeConfigWithClientCerts(
 	msUser.ClientCertificateData = clientCertPEM
 	msUser.ClientKeyData = clientKeyPEM
 
-	kubeConfig := clientcmdapi.Config{
+	return clientcmdapi.Config{
 		CurrentContext: microshiftName,
 		Clusters:       map[string]*clientcmdapi.Cluster{microshiftName: cluster},
 		Contexts:       map[string]*clientcmdapi.Context{microshiftName: msContext},
 		AuthInfos:      map[string]*clientcmdapi.AuthInfo{"user": msUser},
 	}
-
-	return clientcmd.WriteToFile(kubeConfig, path)
 }

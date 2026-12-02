@@ -72,9 +72,10 @@ type Network struct {
 	// automatically allocated from this range.
 	// This parameter can be updated after the cluster is
 	// installed.
+	// Live reload can only widen the active range.
 	// +kubebuilder:validation:Pattern=`^([0-9]{1,4}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])-([0-9]{1,4}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$`
 	// +kubebuilder:default="30000-32767"
-	ServiceNodePortRange string `json:"serviceNodePortRange"`
+	ServiceNodePortRange string `json:"serviceNodePortRange" restart:"kube-apiserver"`
 
 	Multus Multus `json:"multus"`
 
