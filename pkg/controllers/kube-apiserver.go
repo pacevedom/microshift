@@ -256,10 +256,11 @@ func (s *KubeAPIServer) configure(ctx context.Context) error {
 				"quota.openshift.io/ClusterResourceQuota",
 				"quota.openshift.io/ValidateClusterResourceQuota",
 			},
-			"enable-admission-plugins":              {},
-			"send-retry-after-while-not-ready-once": {"true"},
-			"shutdown-delay-duration":               {"0s"},
-			"feature-gates":                         s.featureGateArgs,
+			"enable-admission-plugins":                {},
+			"send-retry-after-while-not-ready-once":   {"true"},
+			"shutdown-delay-duration":                 {"0s"},
+			"shutdown-watch-termination-grace-period": {"250ms"},
+			"feature-gates":                           s.featureGateArgs,
 		},
 		GenericAPIServerConfig: configv1.GenericAPIServerConfig{
 			AdmissionConfig: configv1.AdmissionConfig{
