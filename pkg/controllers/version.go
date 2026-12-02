@@ -42,7 +42,6 @@ func (s *VersionManager) Run(ctx context.Context, ready chan<- struct{}, stopped
 	var cm = "version/microshift-version.yaml"
 
 	defer close(stopped)
-	defer close(ready)
 
 	versionInfo := version.Get()
 	var data = map[string]string{
@@ -58,5 +57,6 @@ func (s *VersionManager) Run(ctx context.Context, ready chan<- struct{}, stopped
 		return err
 	}
 
+	close(ready)
 	return ctx.Err()
 }

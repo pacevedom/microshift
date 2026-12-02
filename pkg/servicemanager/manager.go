@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/openshift/microshift/pkg/config"
@@ -14,27 +15,36 @@ import (
 	"k8s.io/klog/v2"
 )
 
+const (
+	runInProgress uint32 = iota
+	runSucceeded
+	runUnsuccessful
+)
+
 type serviceRun struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
 	ready   <-chan struct{}
 	stopped <-chan struct{}
 
-	// Published by closing stopped, after Run returns and teardown ends.
-	err       error
-	succeeded bool
+	err     error         // Published by closing stopped after teardown.
+	outcome atomic.Uint32 // Published when Run returns, before canceling for teardown.
 }
 
 func (run *serviceRun) isReady() bool {
 	if !sigchannel.IsClosed(run.ready) {
 		return false
 	}
-	if run.ctx.Err() == nil && !sigchannel.IsClosed(run.stopped) {
+	canceled := run.ctx.Err() != nil
+	switch run.outcome.Load() {
+	case runSucceeded:
+		// A ready one-shot remains ready while it tears down and after it exits.
 		return true
+	case runInProgress:
+		return !canceled
+	default:
+		return false
 	}
-	// A one-shot prerequisite can satisfy readiness after completing on its
-	// own, but a failed or explicitly canceled run cannot.
-	return sigchannel.IsClosed(run.stopped) && run.succeeded
 }
 
 type ServiceManager struct {
@@ -181,7 +191,7 @@ func (m *ServiceManager) launchStoppedService(ctx context.Context, service Servi
 	if _, err := m.startableService(ctx, name); err != nil {
 		return nil, err
 	}
-	run := m.asyncRun(m.runCtx, service, runner, false)
+	run := m.asyncRun(m.runCtx, service, runner, false, nil)
 	m.runs[name] = run
 	return run, nil
 }
@@ -352,17 +362,18 @@ func (m *ServiceManager) startServices(ctx context.Context, cfg *config.Config, 
 		prepared[i] = runner
 	}
 
-	// AddService registers services in dependency order.
+	// AddService registers services in dependency order. Schedule each run
+	// without blocking the launch loop on the readiness of a single branch.
 	for i, service := range m.services {
-		for _, dependency := range service.Dependencies() {
-			if err := waitForReady(ctx, runs[dependency].ready); err != nil {
-				return err
-			}
-		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		runs[service.Name()] = m.asyncRun(ctx, service, prepared[i], true)
+		dependencies := service.Dependencies()
+		prerequisites := make([]*serviceRun, len(dependencies))
+		for j, dependency := range dependencies {
+			prerequisites[j] = runs[dependency]
+		}
+		runs[service.Name()] = m.asyncRun(ctx, service, prepared[i], true, prerequisites)
 	}
 
 	for _, run := range runs {
@@ -387,7 +398,30 @@ func waitForStops(runs map[string]*serviceRun) {
 	}
 }
 
-func (m *ServiceManager) asyncRun(parent context.Context, service Service, runner Runner, boot bool) *serviceRun {
+func bootDependenciesReady(ctx context.Context, prerequisites []*serviceRun) bool {
+	for _, prerequisite := range prerequisites {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-prerequisite.ready:
+		case <-prerequisite.stopped:
+			if !prerequisite.isReady() {
+				return false
+			}
+		}
+	}
+	// An earlier dependency can fail while we wait for a later one. Check
+	// all of them again, accepting successfully completed one-shot runs.
+	for _, prerequisite := range prerequisites {
+		if !prerequisite.isReady() {
+			return false
+		}
+	}
+	// Prefer cancellation even if a readiness channel was closed too.
+	return ctx.Err() == nil
+}
+
+func (m *ServiceManager) asyncRun(parent context.Context, service Service, runner Runner, boot bool, prerequisites []*serviceRun) *serviceRun {
 	ctx, cancel := context.WithCancel(parent)
 	ready, runnerStopped, stopped := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	run := &serviceRun{ctx: ctx, cancel: cancel, ready: ready, stopped: stopped}
@@ -395,19 +429,34 @@ func (m *ServiceManager) asyncRun(parent context.Context, service Service, runne
 
 	klog.WithMicroshiftLoggerComponent(name, func() {
 		go func() {
+			if boot && !bootDependenciesReady(ctx, prerequisites) {
+				// No runner was entered, so there is no runner teardown
+				// to wait for. Any prerequisite failure is reported by
+				// that prerequisite, not by its blocked dependents.
+				cancel()
+				close(stopped)
+				return
+			}
 			klog.InfoS("SERVICE STARTING", "service", name)
 			svcStart := time.Now()
 			defer func() {
-				if r := recover(); r != nil {
+				r := recover()
+				panicked := r != nil
+				if panicked {
 					run.err = fmt.Errorf("panicked: %v", r)
 					klog.Errorf("%s panicked: %v trace: %s.", name, r, debug.Stack())
-				} else if !sigchannel.IsClosed(runnerStopped) {
+				}
+				if run.err == nil && ctx.Err() == nil {
+					run.outcome.Store(runSucceeded)
+				} else {
+					run.outcome.Store(runUnsuccessful)
+				}
+				if !panicked && !sigchannel.IsClosed(runnerStopped) {
 					// A returned runner no longer owns a live context, but
 					// teardown may still be in progress.
 					cancel()
 					<-runnerStopped
 				}
-				run.succeeded = run.err == nil && ctx.Err() == nil
 				failed := run.err != nil && !errors.Is(run.err, context.Canceled)
 				// Before runtime readiness the caller gets the failure.
 				// Boot failures and failures of ready services are fatal.

@@ -31,12 +31,12 @@ import (
 
 	"go.etcd.io/etcd/client/pkg/v3/transport"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/serializer"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/client-go/rest"
+	coreclient "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/klog/v2"
 	kubeapiserver "k8s.io/kubernetes/cmd/kube-apiserver/app"
@@ -56,7 +56,7 @@ import (
 )
 
 const (
-	kubeAPIStartupTimeout = 60
+	kubeAPIStartupTimeout = 60 * time.Second
 )
 
 var (
@@ -82,10 +82,10 @@ type KubeAPIServer struct {
 	apiServer           config.ApiServer
 	network             config.Network
 	baseDomain          string
+	adminKubeconfig     string
 	bootstrapKubeconfig string
 	auditPolicy         []byte
 	featureGateArgs     []string
-	servingCAPath       string
 }
 
 func (s *KubeAPIServer) PrepareRun(_ context.Context, cfg *config.Config) (servicemanager.Runner, error) {
@@ -124,6 +124,7 @@ func (s *KubeAPIServer) PrepareRun(_ context.Context, cfg *config.Config) (servi
 		apiServer:           apiServer,
 		network:             network,
 		baseDomain:          cfg.DNS.BaseDomain,
+		adminKubeconfig:     cfg.KubeConfigPath(config.KubeAdmin),
 		bootstrapKubeconfig: cfg.BootstrapKubeConfigPath(),
 		auditPolicy:         auditPolicy,
 		featureGateArgs:     enabledFeatureGates.UnsortedList(),
@@ -151,7 +152,6 @@ func (s *KubeAPIServer) configure(ctx context.Context) error {
 		return fmt.Errorf("failed to configure kube-apiserver audit policy: %w", err)
 	}
 
-	s.servingCAPath = cryptomaterial.ServiceAccountTokenCABundlePath(certsDir)
 	advertiseAddress := s.apiServer.AdvertiseAddresses[0]
 
 	namedCerts := []configv1.NamedCertificate{
@@ -348,17 +348,11 @@ func (s *KubeAPIServer) Run(ctx context.Context, ready chan<- struct{}, stopped 
 		return fmt.Errorf("configuration failed: %w", err)
 	}
 
-	restConfig, err := clientcmd.BuildConfigFromFlags(s.apiServer.URL, "")
+	restConfig, err := clientcmd.BuildConfigFromFlags("", s.adminKubeconfig)
 	if err != nil {
 		return err
 	}
-	if err := rest.SetKubernetesDefaults(restConfig); err != nil {
-		return err
-	}
-	restConfig.NegotiatedSerializer = serializer.NewCodecFactory(runtime.NewScheme())
-	restConfig.CAFile = s.servingCAPath
-
-	restClient, err := rest.UnversionedRESTClientFor(restConfig)
+	coreClient, err := coreclient.NewForConfig(restConfig)
 	if err != nil {
 		return err
 	}
@@ -397,9 +391,11 @@ func (s *KubeAPIServer) Run(ctx context.Context, ready chan<- struct{}, stopped 
 	})
 
 	return util.RunWithReadiness(ctx, s.Name(), ready, cmd.ExecuteContext, func(ctx context.Context) error {
-		err := wait.PollUntilContextTimeout(ctx, time.Second, kubeAPIStartupTimeout*time.Second, true, func(ctx context.Context) (bool, error) {
+		startupCtx, cancel := context.WithTimeout(ctx, kubeAPIStartupTimeout)
+		defer cancel()
+		err := wait.PollUntilContextCancel(startupCtx, time.Second, true, func(ctx context.Context) (bool, error) {
 			var status int
-			if err := restClient.Get().AbsPath("/readyz").Do(ctx).StatusCode(&status).Error(); err != nil {
+			if err := coreClient.RESTClient().Get().AbsPath("/readyz").Do(ctx).StatusCode(&status).Error(); err != nil {
 				klog.Infof("%q not yet ready: %v", s.Name(), err)
 				return false, nil
 			}
@@ -412,8 +408,26 @@ func (s *KubeAPIServer) Run(ctx context.Context, ready chan<- struct{}, stopped 
 		if err != nil {
 			return fmt.Errorf("readiness check failed: %w", err)
 		}
-		return nil
+		return waitForSystemNamespaces(startupCtx, coreClient.Namespaces())
 	})
+}
+
+func waitForSystemNamespaces(ctx context.Context, namespaces coreclient.NamespaceInterface) error {
+	// The API server's system-namespaces controller creates them asynchronously
+	// after its post-start hook. /readyz alone does not guarantee their existence.
+	for _, name := range [...]string{metav1.NamespaceSystem, metav1.NamespacePublic} {
+		err := wait.PollUntilContextCancel(ctx, 100*time.Millisecond, true, func(ctx context.Context) (bool, error) {
+			_, err := namespaces.Get(ctx, name, metav1.GetOptions{})
+			if apierrors.IsNotFound(err) {
+				return false, nil
+			}
+			return err == nil, err
+		})
+		if err != nil {
+			return fmt.Errorf("waiting for namespace %q: %w", name, err)
+		}
+	}
+	return nil
 }
 
 func discoverEtcdServers(ctx context.Context, kubeconfigPath string) ([]string, error) {
