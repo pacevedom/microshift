@@ -27,13 +27,13 @@ type ConfigFileContents [][]byte
 
 // Load merges, defaults, and validates the configuration in the snapshot.
 func (f ConfigFileContents) Load() (*Config, error) {
-	return f.load(false)
+	return f.load(false, getAllHostnames)
 }
 
 // LoadForReload merges the snapshot and checks the live reload switch before
 // loading or validating any other setting. It returns (nil, nil) when paused.
 func (f ConfigFileContents) LoadForReload() (*Config, error) {
-	return f.load(true)
+	return f.load(true, getAllHostnames)
 }
 
 // ValidationError reports a failure from validating the merged configuration,
@@ -78,7 +78,7 @@ func (f ConfigFileContents) merge() ([]byte, error) {
 	return mergedUserConfigPatch, nil
 }
 
-func (f ConfigFileContents) load(forReload bool) (*Config, error) {
+func (f ConfigFileContents) load(forReload bool, lookupHostnames func() ([]string, error)) (*Config, error) {
 	mergedUserConfigPatch, err := f.merge()
 	if err != nil {
 		return nil, err
@@ -109,7 +109,7 @@ func (f ConfigFileContents) load(forReload bool) (*Config, error) {
 		cfg.incorporateUserSettings(userSettings)
 	}
 
-	if err := cfg.updateComputedValues(); err != nil {
+	if err := cfg.updateComputedValues(lookupHostnames); err != nil {
 		return nil, fmt.Errorf("invalid configuration: %w", err)
 	}
 
