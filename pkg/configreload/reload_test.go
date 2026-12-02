@@ -294,14 +294,26 @@ func TestReloadPauseAndResume(t *testing.T) {
 
 func TestReloadEvents(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		restartErr  error
-		failureNote string
-		eventErr    error
-		candidate   string
-		rejection   string
+		name          string
+		restartErr    error
+		failureNote   string
+		failureDetail string
+		eventErr      error
+		candidate     string
+		rejection     string
 	}{
 		{name: "services ready"},
+		{
+			name: "preparation failed with public detail",
+			restartErr: &servicemanager.RestartError{
+				Stage:    "prepare",
+				Service:  "infrastructure-services-manager",
+				Recovery: "unchanged",
+				Err:      fmt.Errorf("private config value: %w", FailureDetail("could not prepare router configuration")),
+			},
+			failureNote:   "stage: prepare; failed service: infrastructure-services-manager; recovery: unchanged",
+			failureDetail: "could not prepare router configuration",
+		},
 		{
 			name: "replacement failed but previous configuration was restored",
 			restartErr: &servicemanager.RestartError{
@@ -433,7 +445,12 @@ func TestReloadEvents(t *testing.T) {
 						require.Equal(t, node.UID, event.Regarding.UID)
 						require.Contains(t, event.Note, tc.failureNote)
 						require.Contains(t, event.Note, "fields: ingress.status; services: infrastructure-services-manager")
-						require.NotContains(t, event.Note, tc.restartErr.Error())
+						require.NotContains(t, event.Note, "private config value")
+						if tc.failureDetail == "" {
+							require.NotContains(t, event.Note, "; error: ")
+						} else {
+							require.Contains(t, event.Note, "; error: "+tc.failureDetail)
+						}
 					}
 				}
 				id, ok := strings.CutSuffix(names["ConfigReloadFailed"], ".failed")

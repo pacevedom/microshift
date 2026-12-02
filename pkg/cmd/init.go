@@ -28,6 +28,7 @@ import (
 	apiserveroptions "k8s.io/kubernetes/pkg/controlplane/apiserver/options"
 
 	"github.com/openshift/microshift/pkg/config"
+	"github.com/openshift/microshift/pkg/configreload"
 	"github.com/openshift/microshift/pkg/util"
 	"github.com/openshift/microshift/pkg/util/cryptomaterial"
 	"github.com/openshift/microshift/pkg/util/cryptomaterial/certchains"
@@ -550,8 +551,13 @@ func initInternalKubeconfigs(
 // Names become directory components. Keep all writes within the configured
 // resource tree, particularly when that tree is a renewal staging directory.
 func adminKubeconfigPath(root, name string) (string, error) {
-	if name == "" || name == "." || name == ".." || name == "kubeconfig" || filepath.Base(name) != name {
-		return "", fmt.Errorf("invalid name for generated administrator kubeconfig")
+	switch {
+	case name == "":
+		return "", configreload.FailureDetail("invalid name for generated administrator kubeconfig: name is empty")
+	case name == "." || name == ".." || name == "kubeconfig":
+		return "", configreload.FailureDetail(fmt.Sprintf("invalid name for generated administrator kubeconfig: %q is reserved", name))
+	case filepath.Base(name) != name:
+		return "", configreload.FailureDetail("invalid name for generated administrator kubeconfig: expected a single path component, not a path or CIDR")
 	}
 	return filepath.Join(root, name, "kubeconfig"), nil
 }

@@ -748,7 +748,10 @@ Event with the same reload ID. It reports the failed stage and service when
 known, and whether the previous configuration was left running (`unchanged`),
 `restored`, or could not be restored (`restore-failed`). When the outcome is
 unavailable, the Event reports `unknown`. These Events refer to the MicroShift
-Node. When the merged configuration fails validation, `ConfigReloadRejected`
+Node. A `prepare` failure occurs before any affected service is stopped.
+`ConfigReloadFailed` includes a diagnostic message when it is safe to publish.
+The journal contains the full error.
+When the merged configuration fails validation, `ConfigReloadRejected`
 includes the validation message, which may name the rejected value. Errors
 from loading or parsing configuration do not include the input in Events.
 

@@ -47,6 +47,12 @@ func (p *reloadEventPublisher) publishRejection(ctx context.Context, detail stri
 	p.publishEvent(ctx, string(uuid.NewUUID()), "Rejected", corev1.EventTypeWarning, "Configuration reload rejected: "+detail)
 }
 
+// FailureDetail is an error message safe to publish in a ConfigReloadFailed
+// Event. Do not include private configuration values or arbitrary error text.
+type FailureDetail string
+
+func (e FailureDetail) Error() string { return string(e) }
+
 func (p *reloadEventPublisher) publishFailure(ctx context.Context, reloadID string, plan restartPlan, err error) {
 	stage, service, recovery := "unknown", "unknown", "unknown"
 	if failure, ok := errors.AsType[*servicemanager.RestartError](err); ok {
@@ -55,9 +61,12 @@ func (p *reloadEventPublisher) publishFailure(ctx context.Context, reloadID stri
 			service = failure.Service
 		}
 	}
-	// Service errors can contain configuration values. Only publish the structured metadata.
 	note := fmt.Sprintf("Configuration reload failed; stage: %s; failed service: %s; recovery: %s; fields: %s; services: %s",
 		stage, service, recovery, strings.Join(plan.fields, ", "), strings.Join(plan.services, ", "))
+	// The full error chain is logged; only explicitly public detail goes in the Event.
+	if detail, ok := errors.AsType[FailureDetail](err); ok {
+		note += "; error: " + detail.Error()
+	}
 	p.publishEvent(ctx, reloadID, "Failed", corev1.EventTypeWarning, note)
 }
 

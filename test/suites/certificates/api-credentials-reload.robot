@@ -51,6 +51,23 @@ External API SAN Can Be Added And Removed Live
     ${current_pid}=    MicroShift Process ID
     Should Be Equal    ${pid}    ${current_pid}
 
+Reserved API SAN Fails Before Restart
+    [Documentation]    A failed credential preparation reports the cause and leaves the admin kubeconfig intact.
+    [Teardown]    Remove Drop In MicroShift Config    ${API_RELOAD_SAN}
+    ${internal}=    Internal Admin Kubeconfig Checksum
+    ${config}=    Show Config    effective
+    ${names}=    Evaluate    json.dumps(($config['apiServer']['subjectAltNames'] or []) + ['kubeconfig'])    modules=json
+    ${override}=    Set Variable    apiServer:\n\ \ subjectAltNames: ${names}\n
+    ${event}    ${_}=    Drop In MicroShift Config Hot Reload
+    ...    ${override}    ${API_RELOAD_SAN}    apiServer.subjectAltNames    outcome=Failed
+    Should Contain    ${event}[note]    stage: prepare; failed service: api-server-credentials; recovery: unchanged
+    Should Contain
+    ...    ${event}[note]
+    ...    error: invalid name for generated administrator kubeconfig: "kubeconfig" is reserved
+    ${current}=    Internal Admin Kubeconfig Checksum
+    Should Be Equal    ${internal}    ${current}
+
+
 Configured External API SAN Is Served After Restart
     [Documentation]    The managed API certificate serves a configured name even if the client cannot resolve it.
     [Tags]    restart
