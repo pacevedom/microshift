@@ -24,6 +24,7 @@ type Manifests struct {
 	// only those paths. Set to an empty list to disable loading
 	// manifests. The entries in the list can be glob patterns to
 	// match multiple subdirectories.
+	// Live reload switches the watched paths without deleting previously applied resources.
 	//
 	// +kubebuilder:default={"/usr/lib/microshift/manifests","/usr/lib/microshift/manifests.d/*","/etc/microshift/manifests","/etc/microshift/manifests.d/*"}
 	KustomizePaths []string `json:"kustomizePaths"`

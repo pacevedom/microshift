@@ -736,6 +736,10 @@ The following changes can be applied without restarting the MicroShift process:
   before and after the edit.
 - `clusterToCluster.dns` updates cache TTLs for remote clusters in the generated
   Corefile. It does not modify a custom Corefile.
+- `clusterToCluster.probeInterval` updates the local `RemoteCluster` probe
+  specs without restarting C2CC or changing routes. The reload does not wait
+  for remote clusters to respond. With C2CC disabled, MicroShift accepts a
+  valid interval without creating probe resources.
 - `etcd.memoryLimitMB` recreates the etcd scope under systemd, briefly
   interrupting access to API storage.
 - `ingress` updates the router configuration. Changing `ingress.listenAddress`
@@ -743,6 +747,12 @@ The following changes can be applied without restarting the MicroShift process:
   Setting `ingress.status` to `Removed` deletes the router resources. Wait for
   the `openshift-ingress` namespace to disappear before setting it to `Managed`.
 - `kubelet` reloads the kubelet configuration.
+- `manifests.kustomizePaths` switches the manifest watcher to the new list and
+  queues an apply in the configured order. `ConfigReloadApplied` confirms that
+  the watcher has switched; it does not confirm that all manifests applied
+  successfully. Removing a path or using an empty list does not remove
+  previously applied resources. Startup `delete/` directories still run only
+  at process startup.
 - `network.serviceNodePortRange` restarts the API server. The new range must
   contain the entire active range so existing NodePort allocations remain valid.
   Shrinking or shifting the range is not supported via live reload.

@@ -2,6 +2,7 @@ package c2cc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -17,15 +18,23 @@ import (
 )
 
 const (
-	reconcileInterval = 2 * time.Second
+	reconcileInterval    = 2 * time.Second
+	probeIntervalTimeout = 15 * time.Second
 )
 
 var healthcheckCRD = []string{"crd/microshift.io_remoteclusters.yaml"}
 
+type probeIntervalRequest struct {
+	ctx      context.Context
+	interval time.Duration
+	result   chan error
+}
+
 type C2CCRouteManager struct {
-	cfg        *config.Config
-	nodeName   string
-	kubeconfig string
+	cfg                   *config.Config
+	nodeName              string
+	kubeconfig            string
+	probeIntervalRequests chan probeIntervalRequest
 
 	kubeClient       kubernetes.Interface
 	microshiftClient microshiftclient.MicroshiftV1alpha1Interface
@@ -37,16 +46,85 @@ type C2CCRouteManager struct {
 	healthcheck      *healthcheckCRManager
 }
 
+// NewC2CCRouteManager creates the service factory and its live-update channel.
+func NewC2CCRouteManager() *C2CCRouteManager {
+	return &C2CCRouteManager{
+		probeIntervalRequests: make(chan probeIntervalRequest),
+	}
+}
+
 func (c *C2CCRouteManager) PrepareRun(_ context.Context, cfg *config.Config) (servicemanager.Runner, error) {
 	return &C2CCRouteManager{
-		cfg:        cfg,
-		nodeName:   cfg.Node.HostnameOverride,
-		kubeconfig: cfg.KubeConfigPath(config.KubeAdmin),
+		cfg:                   cfg,
+		nodeName:              cfg.Node.HostnameOverride,
+		kubeconfig:            cfg.KubeConfigPath(config.KubeAdmin),
+		probeIntervalRequests: c.probeIntervalRequests,
 	}, nil
 }
 
 func (c *C2CCRouteManager) Name() string           { return "c2cc-route-manager" }
 func (c *C2CCRouteManager) Dependencies() []string { return []string{"kubelet"} }
+
+// UpdateProbeInterval updates the probe interval on the running, enabled C2CC service.
+func (c *C2CCRouteManager) UpdateProbeInterval(ctx context.Context, interval time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, probeIntervalTimeout)
+	defer cancel()
+
+	request := probeIntervalRequest{ctx: ctx, interval: interval, result: make(chan error)}
+	select {
+	case <-ctx.Done():
+		return c.probeIntervalError("unchanged", ctx.Err())
+	case c.probeIntervalRequests <- request:
+		// After handoff, wait for the outcome even if ctx expires. The running
+		// service must finish any required rollback before reporting failure.
+		return <-request.result
+	}
+}
+
+func (c *C2CCRouteManager) handleProbeIntervalRequest(runCtx context.Context, request probeIntervalRequest) {
+	ctx, cancel := context.WithCancel(request.ctx)
+	defer cancel()
+	stop := context.AfterFunc(runCtx, cancel)
+	defer stop()
+	if runCtx.Err() != nil {
+		cancel()
+	}
+	request.result <- c.applyProbeInterval(ctx, request.interval)
+}
+
+func (c *C2CCRouteManager) applyProbeInterval(ctx context.Context, interval time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return c.probeIntervalError("unchanged", err)
+	}
+
+	previous := c.healthcheck.probeInterval
+	c.healthcheck.probeInterval = interval
+	attemptedWrite, err := c.healthcheck.reconcileDesired(ctx, false)
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err == nil {
+		return nil
+	}
+
+	c.healthcheck.probeInterval = previous
+	if !attemptedWrite {
+		return c.probeIntervalError("unchanged", err)
+	}
+
+	rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), probeIntervalTimeout)
+	defer cancel()
+	if _, rollbackErr := c.healthcheck.reconcileDesired(rollbackCtx, false); rollbackErr != nil {
+		return c.probeIntervalError("restore-failed", errors.Join(err, fmt.Errorf("restoring previous probe interval: %w", rollbackErr)))
+	}
+	return c.probeIntervalError("restored", err)
+}
+
+func (c *C2CCRouteManager) probeIntervalError(recovery string, err error) error {
+	return &servicemanager.RestartError{
+		Stage: "apply-probe-interval", Service: c.Name(), Recovery: recovery, Err: err,
+	}
+}
 
 func (c *C2CCRouteManager) Run(ctx context.Context, ready chan<- struct{}, stopped chan<- struct{}) error {
 	defer close(stopped)
@@ -122,6 +200,8 @@ func (c *C2CCRouteManager) Run(ctx context.Context, ready chan<- struct{}, stopp
 		case <-ctx.Done():
 			klog.Infof("Shutting down, routes preserved")
 			return ctx.Err()
+		case request := <-c.probeIntervalRequests:
+			c.handleProbeIntervalRequest(ctx, request)
 		case <-ticker.C:
 			klog.V(4).Infof("Periodic resync")
 			c.fullReconcile(ctx)

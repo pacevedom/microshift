@@ -318,7 +318,8 @@ func RunMicroshift(cfg *config.Config) error {
 	util.Must(m.AddService(&controllers.HostsWatcherManager{}))
 	util.Must(m.AddService(&controllers.DNSConfigurationWatcherManager{}))
 	util.Must(m.AddService(&gdp.GenericDevicePlugin{}))
-	util.Must(m.AddService(&c2cc.C2CCRouteManager{}))
+	c2ccRoutes := c2cc.NewC2CCRouteManager()
+	util.Must(m.AddService(c2ccRoutes))
 
 	// Storing and clearing the env, so other components don't send the READY=1 until MicroShift is fully ready
 	notifySocket := os.Getenv("NOTIFY_SOCKET")
@@ -372,7 +373,8 @@ func RunMicroshift(cfg *config.Config) error {
 		postStartupCtx, cancel := context.WithCancel(runCtx)
 		stopPostStartup = cancel
 		// Process startup deletions and applies, then watch for live applies.
-		kustomize.NewKustomizer(cfg).RunStandalone(postStartupCtx)
+		manifests := kustomize.NewKustomizer(cfg)
+		manifests.RunStandalone(postStartupCtx)
 
 		// Provision certs for optional components after kustomize creates their namespaces.
 		// Runs concurrently because it polls for the namespace created by kustomize.
@@ -389,11 +391,15 @@ func RunMicroshift(cfg *config.Config) error {
 			}
 		}()
 
+		live := configreload.LiveUpdates{
+			PrepareManifestPaths: manifests.PreparePaths,
+			UpdateProbeInterval:  c2ccRoutes.UpdateProbeInterval,
+		}
 		done := make(chan struct{})
 		reloadStopped = done
 		go func() {
 			defer close(done)
-			if err := configreload.Run(postStartupCtx, cfg, m.RestartServices); err != nil && postStartupCtx.Err() == nil {
+			if err := configreload.Run(postStartupCtx, cfg, m.RestartServices, live); err != nil && postStartupCtx.Err() == nil {
 				klog.ErrorS(err, "MicroShift configuration watch stopped")
 			}
 		}()

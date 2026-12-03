@@ -108,6 +108,28 @@ func TestPlanRestartMappings(t *testing.T) {
 	}
 }
 
+func TestPlanManifestPathsAndProbeInterval(t *testing.T) {
+	previous := config.Config{
+		Manifests: config.Manifests{KustomizePaths: []string{"/etc/microshift/manifests"}},
+		C2CC:      config.C2CC{ProbeInterval: "10s", ResolvedProbeInterval: 10 * time.Second},
+	}
+	next := previous
+	next.Manifests.KustomizePaths = []string{}
+	next.C2CC.ProbeInterval = "15s"
+	next.C2CC.ResolvedProbeInterval = 15 * time.Second
+
+	plan, err := planRestart(&previous, &next)
+	require.NoError(t, err)
+	require.Equal(t, []string{"clusterToCluster.probeInterval", "manifests.kustomizePaths"}, plan.fields)
+	require.Empty(t, plan.services)
+	require.True(t, plan.changeManifestPaths)
+	require.True(t, plan.changeProbeInterval)
+
+	next.C2CC.ResolvedRouteTableID = 205
+	_, err = planRestart(&previous, &next)
+	require.ErrorContains(t, err, "clusterToCluster.ResolvedRouteTableID")
+}
+
 func TestPlanNodePortRangeChange(t *testing.T) {
 	old := config.Config{Network: config.Network{ServiceNodePortRange: "30000-32767"}}
 	for _, tc := range []struct {
@@ -198,6 +220,89 @@ func TestReloadFromDisk(t *testing.T) {
 	writeConfig(t, dropIn, hostsYAML(replacement))
 	reload()
 	require.Equal(t, []string{replacement, masked}, attempts, "a failed restart must not advance the applied config")
+}
+
+func TestReloadManifestPaths(t *testing.T) {
+	boot, err := (config.ConfigFileContents{}).Load()
+	require.NoError(t, err)
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "test-node", UID: "node-uid"}}
+	client := fake.NewClientset(node)
+	dir := t.TempDir()
+	activated := false
+	r := reloader{
+		mainFile:  filepath.Join(dir, "config.yaml"),
+		dropInDir: filepath.Join(dir, "config.d"),
+		applied:   boot,
+		events:    &reloadEventPublisher{client: client, nodeName: node.Name},
+		live: LiveUpdates{
+			PrepareManifestPaths: func(paths config.Manifests) (func(context.Context), func(), error) {
+				require.NotNil(t, paths.KustomizePaths)
+				require.Empty(t, paths.KustomizePaths)
+				return func(context.Context) { activated = true }, func() {}, nil
+			},
+		},
+	}
+	writeConfig(t, r.mainFile, "manifests: {kustomizePaths: []}\n")
+	r.reload(t.Context())
+	require.True(t, activated)
+	require.Empty(t, r.applied.Manifests.KustomizePaths)
+	list, err := client.EventsV1().Events(metav1.NamespaceSystem).List(t.Context(), metav1.ListOptions{})
+	require.NoError(t, err)
+	var reasons []string
+	for _, item := range list.Items {
+		require.Contains(t, item.Note, "fields: manifests.kustomizePaths; services: none")
+		reasons = append(reasons, item.Reason)
+	}
+	require.ElementsMatch(t, []string{"ConfigReloadDetected", "ConfigReloadApplied"}, reasons)
+}
+
+func TestReloadRestoresProbeIntervalAfterMixedRestartFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		restoreErr error
+		recovery   string
+	}{
+		{name: "previous interval restored", recovery: "restored"},
+		{name: "previous interval not restored", restoreErr: errors.New("API unavailable"), recovery: "restore-failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			boot := &config.Config{
+				C2CC: config.C2CC{RemoteClusters: []config.RemoteCluster{{}}, ResolvedProbeInterval: 10 * time.Second},
+			}
+			next := *boot
+			next.C2CC.ResolvedProbeInterval = 20 * time.Second
+			var intervals []time.Duration
+			activated, discarded := false, false
+			r := reloader{
+				applied: boot,
+				restart: func(context.Context, *config.Config, *config.Config, ...string) error {
+					require.Equal(t, []time.Duration{20 * time.Second}, intervals)
+					return &servicemanager.RestartError{Stage: "start", Recovery: "restored", Err: errors.New("startup failed")}
+				},
+				live: LiveUpdates{
+					PrepareManifestPaths: func(config.Manifests) (func(context.Context), func(), error) {
+						return func(context.Context) { activated = true }, func() { discarded = true }, nil
+					},
+					UpdateProbeInterval: func(_ context.Context, interval time.Duration) error {
+						intervals = append(intervals, interval)
+						if interval == boot.C2CC.ResolvedProbeInterval {
+							return tc.restoreErr
+						}
+						return nil
+					},
+				},
+			}
+			err := r.apply(t.Context(), &next, restartPlan{
+				services: []string{"kube-apiserver"}, changeManifestPaths: true, changeProbeInterval: true,
+			})
+			var failure *servicemanager.RestartError
+			require.ErrorAs(t, err, &failure)
+			require.Equal(t, tc.recovery, failure.Recovery)
+			require.Equal(t, []time.Duration{20 * time.Second, 10 * time.Second}, intervals)
+			require.False(t, activated, "the previous watcher must remain active")
+			require.True(t, discarded, "the unused candidate watch must be released")
+		})
+	}
 }
 
 func TestReloadLogLevel(t *testing.T) {
@@ -418,6 +523,11 @@ func TestReloadEvents(t *testing.T) {
 		candidate     string
 		rejection     string
 	}{
+		{
+			name:      "invalid probe interval while C2CC is disabled",
+			candidate: "clusterToCluster: {probeInterval: 500ms}\n",
+			rejection: "probeInterval must be between 1s and 5m",
+		},
 		{name: "services ready"},
 		{
 			name: "preparation failed with public detail",

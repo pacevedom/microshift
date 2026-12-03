@@ -788,6 +788,35 @@ func TestC2CC_ProbeIntervalValidation(t *testing.T) {
 	})
 }
 
+func TestC2CC_ProbeIntervalWithNoRemoteClusters(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		yaml string
+		want time.Duration
+		err  string
+	}{
+		{name: "default", want: 10 * time.Second},
+		{name: "configured", yaml: "clusterToCluster: {probeInterval: 30s}", want: 30 * time.Second},
+		{name: "malformed", yaml: "clusterToCluster: {probeInterval: invalid}", err: "is not a valid duration"},
+		{name: "out of range", yaml: "clusterToCluster: {probeInterval: 500ms}", err: "must be between 1s and 5m"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := ConfigFileContents{[]byte(tc.yaml)}
+			cfg, err := files.load(false, func() ([]string, error) {
+				return []string{"node.example.test"}, nil
+			})
+			if tc.err != "" {
+				require.ErrorAs(t, err, new(*ValidationError))
+				require.ErrorContains(t, err, tc.err)
+				return
+			}
+			require.NoError(t, err)
+			assert.False(t, cfg.C2CC.IsEnabled())
+			assert.Equal(t, tc.want, cfg.C2CC.ResolvedProbeInterval)
+		})
+	}
+}
+
 func TestC2CC_ProbeIPs(t *testing.T) {
 	stubHostIPs(t, nil)
 

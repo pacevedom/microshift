@@ -74,6 +74,7 @@ clusterToCluster:
         cacheTTL: 10
     # Interval between healthcheck probe attempts to each remote cluster.
     # Parsed as a Go duration string (e.g. "10s", "1m"). Must be between 1s and 5m.
+    # Live reload updates the local RemoteCluster probe specs without restarting C2CC.
     probeInterval: 10s
     # List of remote clusters to establish connectivity with.
     # C2CC is disabled when this list is empty.
@@ -705,6 +706,7 @@ manifests:
     # only those paths. Set to an empty list to disable loading
     # manifests. The entries in the list can be glob patterns to
     # match multiple subdirectories.
+    # Live reload switches the watched paths without deleting previously applied resources.
     kustomizePaths:
         - /usr/lib/microshift/manifests
         - /usr/lib/microshift/manifests.d/*

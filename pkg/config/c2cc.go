@@ -56,6 +56,7 @@ type C2CC struct {
 
 	// Interval between healthcheck probe attempts to each remote cluster.
 	// Parsed as a Go duration string (e.g. "10s", "1m"). Must be between 1s and 5m.
+	// Live reload updates the local RemoteCluster probe specs without restarting C2CC.
 	// +kubebuilder:default="10s"
 	ProbeInterval string `json:"probeInterval,omitempty"`
 
@@ -308,6 +309,12 @@ func (d *C2CCDNS) validate() error {
 }
 
 func (c *C2CC) validate(cfg *Config) error {
+	probeInterval, probeIntervalErr := c.validateProbeInterval()
+	if !c.IsEnabled() {
+		c.ResolvedProbeInterval = probeInterval
+		return probeIntervalErr
+	}
+
 	if cfg.Network.CNIPlugin != CniPluginUnset && cfg.Network.CNIPlugin != CniPluginOVNK {
 		return fmt.Errorf("cluster to cluster requires OVN-Kubernetes CNI (network.cniPlugin must be \"\" or \"ovnk\", got %q)", cfg.Network.CNIPlugin)
 	}
@@ -369,9 +376,8 @@ func (c *C2CC) validate(cfg *Config) error {
 			seenNextHops, seenRemoteDomains, &seenCIDRs)...)
 	}
 
-	probeInterval, err := c.validateProbeInterval()
-	if err != nil {
-		errs = append(errs, err)
+	if probeIntervalErr != nil {
+		errs = append(errs, probeIntervalErr)
 	}
 
 	if err := errors.Join(errs...); err != nil {

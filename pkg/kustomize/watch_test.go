@@ -57,3 +57,31 @@ func TestManifestWatchDiscoversNewAppsAndNestedInputs(t *testing.T) {
 	require.NoError(t, os.Rename(staged, filepath.Join(inputs, "value.txt")))
 	waitForChange()
 }
+
+func TestManifestPathReloadRecoversFromInvalidStartupWatch(t *testing.T) {
+	root := t.TempDir()
+	invalid := config.Manifests{KustomizePaths: []string{filepath.Join(root, "[")}}
+	cfg := &config.Config{Manifests: invalid}
+	s := NewKustomizer(cfg)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	done := make(chan error, 1)
+	go func() { done <- s.run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	_, _, err := s.PreparePaths(invalid)
+	require.ErrorIs(t, err, filepath.ErrBadPattern)
+
+	for _, manifests := range []config.Manifests{
+		{KustomizePaths: []string{filepath.Join(root, "missing", "*")}},
+		{KustomizePaths: []string{}},
+	} {
+		activate, discard, err := s.PreparePaths(manifests)
+		require.NoError(t, err)
+		defer discard()
+		activate(ctx)
+		require.NoError(t, ctx.Err(), "the worker did not accept the new paths")
+	}
+}

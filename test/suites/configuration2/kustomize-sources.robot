@@ -50,7 +50,7 @@ ${GLOB_PATHS}           SEPARATOR=\n
 
 *** Test Cases ***
 Empty Kustomize Paths Disables Manifests
-    [Documentation]    Setting kustomizePaths to an empty list disables all manifest loading.
+    [Documentation]    Start with manifests disabled, then enable and disable loading in process without pruning.
     Deploy Test Manifests    ${MANIFEST_DIR_1}    ksrc-empty-ns
     Drop In MicroShift Config    ${EMPTY_PATHS}    10-kustomize
 
@@ -58,7 +58,17 @@ Empty Kustomize Paths Disables Manifests
 
     ConfigMap Should Not Exist    ksrc-empty-ns
 
-    [Teardown]    Cleanup Kustomize Test    ksrc-empty-ns    ${MANIFEST_DIR_1}
+    Drop In MicroShift Config Hot Reload    ${SINGLE_PATH}    10-kustomize    manifests.kustomizePaths
+    Wait Until Keyword Succeeds    20x    10s
+    ...    Oc Get    configmap    ksrc-empty-ns    ${CONFIGMAP_NAME}
+
+    Drop In MicroShift Config Hot Reload    ${EMPTY_PATHS}    10-kustomize    manifests.kustomizePaths
+    Oc Get    configmap    ksrc-empty-ns    ${CONFIGMAP_NAME}
+
+    [Teardown]    Run Keywords
+    ...    Remove Manifest Directory    ${MANIFEST_DIR_1}
+    ...    AND    Remove Drop In MicroShift Config    10-kustomize
+    ...    AND    Oc Delete    namespace ksrc-empty-ns --ignore-not-found
 
 Single Kustomize Path
     [Documentation]    Setting a single kustomizePath should load manifests only from that path.

@@ -23,6 +23,9 @@ type manifestWatch struct {
 }
 
 func openManifestWatch(paths []string) (*manifestWatch, error) {
+	if len(paths) == 0 {
+		return nil, nil
+	}
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
 		return nil, err

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/openshift/microshift/pkg/config"
@@ -25,15 +26,53 @@ const (
 )
 
 type Kustomizer struct {
-	cfg        *config.Config
-	kubeconfig string
+	cfg         *config.Config
+	kubeconfig  string
+	pathUpdates chan manifestPathUpdate
+}
+
+type manifestPathUpdate struct {
+	manifests config.Manifests
+	watch     *manifestWatch
+	accepted  chan struct{}
 }
 
 func NewKustomizer(cfg *config.Config) *Kustomizer {
 	return &Kustomizer{
-		cfg:        cfg,
-		kubeconfig: cfg.KubeConfigPath(config.KubeAdmin),
+		cfg:         cfg,
+		kubeconfig:  cfg.KubeConfigPath(config.KubeAdmin),
+		pathUpdates: make(chan manifestPathUpdate),
 	}
+}
+
+// PreparePaths opens the candidate watch without changing the active paths.
+// Activation hands the watch to the worker; it does not wait for workload apply.
+func (s *Kustomizer) PreparePaths(manifests config.Manifests) (activate func(context.Context), discard func(), err error) {
+	manifests.KustomizePaths = slices.Clone(manifests.KustomizePaths)
+	pending, err := openManifestWatch(manifests.KustomizePaths)
+	if err != nil {
+		return nil, nil, err
+	}
+	activate = func(ctx context.Context) {
+		update := manifestPathUpdate{manifests: manifests, watch: pending, accepted: make(chan struct{})}
+		select {
+		case <-ctx.Done():
+			return
+		case s.pathUpdates <- update:
+			pending = nil
+		}
+		select {
+		case <-ctx.Done():
+		case <-update.accepted:
+		}
+	}
+	discard = func() {
+		if pending != nil {
+			_ = pending.Close()
+			pending = nil
+		}
+	}
+	return activate, discard, nil
 }
 
 func (s *Kustomizer) RunStandalone(ctx context.Context) {
@@ -45,28 +84,30 @@ func (s *Kustomizer) RunStandalone(ctx context.Context) {
 }
 
 func (s *Kustomizer) run(ctx context.Context) error {
-	paths := s.cfg.Manifests.KustomizePaths
-	if len(paths) == 0 {
-		return nil
+	manifests := s.cfg.Manifests
+	w, err := openManifestWatch(manifests.KustomizePaths)
+	if err != nil {
+		klog.ErrorS(err, "Could not watch initial Kustomize manifest paths")
 	}
+	return s.applyChanges(ctx, manifests, w)
+}
 
-	// Watch before the initial pass so writes during startup queue a live apply.
+func startManifestWatch(ctx context.Context, paths []string, w *manifestWatch, changes chan<- struct{}) (context.CancelFunc, <-chan error) {
+	if w == nil {
+		return nil, nil
+	}
 	watchCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	changes := make(chan struct{}, 1)
 	watchDone := make(chan error, 1)
-	w, watchErr := openManifestWatch(paths)
-	if watchErr != nil {
-		klog.ErrorS(watchErr, "Could not watch Kustomize manifests; only applying at startup")
-	} else {
-		go func() { watchDone <- w.run(watchCtx, paths, changes) }()
-	}
+	go func() { watchDone <- w.run(watchCtx, paths, changes) }()
+	return cancel, watchDone
+}
 
-	kustomizationPaths, err := s.cfg.Manifests.GetKustomizationPaths()
+func (s *Kustomizer) applyStartup(ctx context.Context, manifests config.Manifests) error {
+	kustomizationPaths, err := manifests.GetKustomizationPaths()
 	if err != nil {
 		return fmt.Errorf("failed to find any kustomization paths: %w", err)
 	}
-	deletePaths, err := s.cfg.Manifests.GetKustomizationDeletePaths()
+	deletePaths, err := manifests.GetKustomizationDeletePaths()
 	if err != nil {
 		return fmt.Errorf("failed to find any delete kustomization paths: %w", err)
 	}
@@ -79,13 +120,24 @@ func (s *Kustomizer) run(ctx context.Context) error {
 		s.handleKustomizationPath(ctx, path, "Applying", applyKustomization)
 	}
 
-	if watchErr != nil {
-		return ctx.Err()
-	}
-	return s.applyChanges(ctx, changes, watchDone)
+	return nil
 }
 
-func (s *Kustomizer) applyChanges(ctx context.Context, changes <-chan struct{}, watchDone <-chan error) error {
+func (s *Kustomizer) applyChanges(ctx context.Context, manifests config.Manifests, w *manifestWatch) error {
+	// Watch before the initial pass so writes during startup queue a live apply.
+	changes := make(chan struct{}, 1)
+	cancelWatch, watchDone := startManifestWatch(ctx, manifests.KustomizePaths, w, changes)
+	stopWatch := func() {
+		if cancelWatch != nil {
+			cancelWatch()
+			<-watchDone
+		}
+	}
+	defer stopWatch()
+	if err := s.applyStartup(ctx, manifests); err != nil {
+		klog.ErrorS(err, "Could not discover startup Kustomize manifests")
+	}
+
 	var retry *time.Timer
 	defer func() {
 		if retry != nil {
@@ -94,21 +146,44 @@ func (s *Kustomizer) applyChanges(ctx context.Context, changes <-chan struct{}, 
 	}()
 	var retryC <-chan time.Time
 	var retryUntil time.Time
+	stopRetry := func() {
+		if retry != nil {
+			retry.Stop()
+			retryC = nil
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case err := <-watchDone:
-			return err
+			cancelWatch()
+			cancelWatch, watchDone = nil, nil
+			if ctx.Err() == nil {
+				klog.ErrorS(err, "Kustomize manifest watch stopped")
+			}
+			continue
+		case update := <-s.pathUpdates:
+			stopWatch()
+			stopRetry()
+			manifests = update.manifests
+			// Do not replay pending changes from the previous topology.
+			changes = make(chan struct{}, 1)
+			cancelWatch, watchDone = startManifestWatch(ctx, manifests.KustomizePaths, update.watch, changes)
+			if len(manifests.KustomizePaths) != 0 {
+				select {
+				case changes <- struct{}{}:
+				default:
+				}
+			}
+			close(update.accepted)
+			continue
 		case <-changes:
 			retryUntil = time.Now().Add(retryTimeout)
 		case <-retryC:
 		}
-		if retry != nil {
-			retry.Stop()
-			retryC = nil
-		}
-		if s.applyLive(ctx) && ctx.Err() == nil && time.Now().Before(retryUntil) {
+		stopRetry()
+		if s.applyLive(ctx, manifests) && ctx.Err() == nil && time.Now().Before(retryUntil) {
 			if retry == nil {
 				retry = time.NewTimer(retryInterval)
 			} else {
@@ -121,8 +196,8 @@ func (s *Kustomizer) applyChanges(ctx context.Context, changes <-chan struct{}, 
 
 // Do not replay startup deletions. Reapply in configured order so overlays
 // still win, even when the change was in an earlier kustomization.
-func (s *Kustomizer) applyLive(ctx context.Context) (failed bool) {
-	paths, err := s.cfg.Manifests.GetKustomizationPaths()
+func (s *Kustomizer) applyLive(ctx context.Context, manifests config.Manifests) (failed bool) {
+	paths, err := manifests.GetKustomizationPaths()
 	if err != nil {
 		klog.ErrorS(err, "Could not discover Kustomize manifests for live apply")
 		return true

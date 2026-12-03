@@ -763,10 +763,8 @@ func (c *Config) validate() error {
 	if err := c.Network.Multus.Validate(); err != nil {
 		return fmt.Errorf("error validating multus configuration: %v", err)
 	}
-	if c.C2CC.IsEnabled() {
-		if err := c.C2CC.validate(c); err != nil {
-			return fmt.Errorf("error validating clusterToCluster: %w", err)
-		}
+	if err := c.C2CC.validate(c); err != nil {
+		return fmt.Errorf("error validating clusterToCluster: %w", err)
 	}
 	// The kubelet image credential-provider paths are validated by the kubelet
 	// component at launch (kubeletcredential.Validate, see pkg/node), not here:

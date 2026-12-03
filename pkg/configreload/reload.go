@@ -8,6 +8,7 @@ import (
 	"errors"
 	"slices"
 	"strconv"
+	"time"
 
 	"github.com/openshift/microshift/pkg/config"
 	"github.com/openshift/microshift/pkg/servicemanager"
@@ -27,13 +28,19 @@ var ErrPendingCertificateRenewal = errors.New("an existing pending certificate r
 // timeouts, and recovery if it stops a service but cannot start its replacement.
 type RestartFunc func(ctx context.Context, previous, candidate *config.Config, names ...string) error
 
+// LiveUpdates applies config changes that do not require service restarts.
+type LiveUpdates struct {
+	PrepareManifestPaths func(config.Manifests) (activate func(context.Context), discard func(), err error)
+	UpdateProbeInterval  func(context.Context, time.Duration) error
+}
+
 // Run watches the MicroShift configuration files and processes one candidate
 // at a time until ctx is canceled or the watcher fails. The first candidate
 // is compared with the validated config used at startup. The supplied config
 // and subsequent candidates must be treated as immutable.
-func Run(ctx context.Context, applied *config.Config, restart RestartFunc) error {
-	if applied == nil || restart == nil {
-		return errors.New("config reload requires the applied configuration and a restart function")
+func Run(ctx context.Context, applied *config.Config, restart RestartFunc, live LiveUpdates) error {
+	if applied == nil || restart == nil || live.PrepareManifestPaths == nil || live.UpdateProbeInterval == nil {
+		return errors.New("config reload requires the applied configuration, a restart function, and live update handlers")
 	}
 	events, err := newReloadEventPublisher(applied)
 	if err != nil {
@@ -45,6 +52,7 @@ func Run(ctx context.Context, applied *config.Config, restart RestartFunc) error
 		applied:   applied,
 		restart:   restart,
 		events:    events,
+		live:      live,
 	}
 	return r.run(ctx)
 }
@@ -63,6 +71,7 @@ type reloader struct {
 	applied   *config.Config
 	restart   RestartFunc
 	events    *reloadEventPublisher
+	live      LiveUpdates
 
 	observed config.ConfigFileContents
 	checked  bool
@@ -144,11 +153,10 @@ func (r *reloader) reload(ctx context.Context) {
 		reloadID = string(uuid.NewUUID())
 		r.events.publish(ctx, reloadID, "Detected", plan)
 	}
-	if len(plan.services) > 0 {
-		err = r.restart(ctx, r.applied, candidate, plan.services...)
-	}
+	err = r.apply(ctx, candidate, plan)
 	if err != nil {
-		if errors.Is(err, ErrPendingCertificateRenewal) {
+		failure, _ := errors.AsType[*servicemanager.RestartError](err)
+		if errors.Is(err, ErrPendingCertificateRenewal) && (failure == nil || failure.Recovery != "restore-failed") {
 			detail := ErrPendingCertificateRenewal.Error()
 			klog.InfoS("MicroShift config reload rejected: "+detail, "fields", plan.fields)
 			if r.events != nil && ctx.Err() == nil {
@@ -157,7 +165,7 @@ func (r *reloader) reload(ctx context.Context) {
 			return
 		}
 		klog.ErrorS(err, "MicroShift config reload failed", "fields", plan.fields, "services", plan.services)
-		if failure, ok := errors.AsType[*servicemanager.RestartError](err); ok {
+		if failure != nil {
 			switch failure.Recovery {
 			case "restored":
 				r.hold = reloadHoldUntilDisabled
@@ -191,4 +199,57 @@ func (r *reloader) reload(ctx context.Context) {
 	if r.events != nil {
 		r.events.publish(ctx, reloadID, "Applied", plan)
 	}
+}
+
+func (r *reloader) apply(ctx context.Context, candidate *config.Config, plan restartPlan) error {
+	var activatePaths func(context.Context)
+	if plan.changeManifestPaths {
+		activate, discard, err := r.live.PrepareManifestPaths(candidate.Manifests)
+		if err != nil {
+			return &servicemanager.RestartError{
+				Stage: "prepare-manifest-paths", Recovery: "unchanged",
+				Err: errors.Join(FailureDetail("could not prepare Kustomize manifest watch; check the MicroShift journal"), err),
+			}
+		}
+		defer discard()
+		activatePaths = activate
+	}
+
+	previousInterval := r.applied.C2CC.ResolvedProbeInterval
+	nextInterval := candidate.C2CC.ResolvedProbeInterval
+	updateProbes := plan.changeProbeInterval && candidate.C2CC.IsEnabled() && previousInterval != nextInterval
+	if updateProbes {
+		if err := r.live.UpdateProbeInterval(ctx, nextInterval); err != nil {
+			return err
+		}
+	}
+	if len(plan.services) > 0 {
+		if err := r.restart(ctx, r.applied, candidate, plan.services...); err != nil {
+			if updateProbes && ctx.Err() == nil {
+				return r.restoreProbeInterval(ctx, previousInterval, err)
+			}
+			return err
+		}
+	}
+	if activatePaths != nil {
+		activatePaths(ctx)
+	}
+	return ctx.Err()
+}
+
+func (r *reloader) restoreProbeInterval(ctx context.Context, previous time.Duration, restartErr error) error {
+	if err := r.live.UpdateProbeInterval(ctx, previous); err != nil {
+		return &servicemanager.RestartError{
+			Stage: "restore-probe-interval", Service: "c2cc-route-manager", Recovery: "restore-failed",
+			Err: errors.Join(FailureDetail("could not restore the previous probe interval; restart MicroShift"), restartErr, err),
+		}
+	}
+	if failure, ok := errors.AsType[*servicemanager.RestartError](restartErr); ok && failure.Recovery != "restore-failed" {
+		// The service configuration itself might be unchanged, but local
+		// probe specs were rolled back. Pause on recovery as for other edits.
+		return &servicemanager.RestartError{
+			Stage: failure.Stage, Service: failure.Service, Recovery: "restored", Err: restartErr,
+		}
+	}
+	return restartErr
 }

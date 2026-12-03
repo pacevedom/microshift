@@ -230,7 +230,7 @@
           }
         },
         "probeInterval": {
-          "description": "Interval between healthcheck probe attempts to each remote cluster.\nParsed as a Go duration string (e.g. \"10s\", \"1m\"). Must be between 1s and 5m.",
+          "description": "Interval between healthcheck probe attempts to each remote cluster.\nParsed as a Go duration string (e.g. \"10s\", \"1m\"). Must be between 1s and 5m.\nLive reload updates the local RemoteCluster probe specs without restarting C2CC.",
           "type": "string",
           "default": "10s"
         },
@@ -1054,7 +1054,7 @@
       ],
       "properties": {
         "kustomizePaths": {
-          "description": "The locations on the filesystem to scan for kustomization\nfiles to use to load manifests. Set to a list of paths to scan\nonly those paths. Set to an empty list to disable loading\nmanifests. The entries in the list can be glob patterns to\nmatch multiple subdirectories.",
+          "description": "The locations on the filesystem to scan for kustomization\nfiles to use to load manifests. Set to a list of paths to scan\nonly those paths. Set to an empty list to disable loading\nmanifests. The entries in the list can be glob patterns to\nmatch multiple subdirectories.\nLive reload switches the watched paths without deleting previously applied resources.",
           "type": "array",
           "default": [
             "/usr/lib/microshift/manifests",

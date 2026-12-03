@@ -2,8 +2,10 @@
 Documentation       Verify C2CC RemoteCluster CRD and CR lifecycle.
 ...                 Checks that the CRD is registered, CRs are created per remote cluster,
 ...                 and CR specs match the expected probe targets.
+...                 Also checks that updating the probe interval does not restart C2CC.
 
 Resource            ../../../resources/microshift-process.resource
+Resource            ../../../resources/microshift-config.resource
 Resource            ../../../resources/kubeconfig.resource
 Resource            ../../../resources/oc.resource
 Resource            ../../../resources/c2cc.resource
@@ -12,6 +14,10 @@ Suite Setup         C2CC Suite Setup
 Suite Teardown      C2CC Suite Teardown
 
 Test Tags           c2cc
+
+
+*** Variables ***
+${PROBE_INTERVAL_DROP_IN}       99-test-c2cc-probe-interval
 
 
 *** Test Cases ***
@@ -55,6 +61,35 @@ Correct Dual Stack RemoteCluster CR Spec
     Verify RemoteCluster CR Spec    cluster-b    ${CLUSTER_C_SVC_CIDR_DUAL}
     Verify RemoteCluster CR Spec    cluster-c    ${CLUSTER_A_SVC_CIDR_DUAL}
     Verify RemoteCluster CR Spec    cluster-c    ${CLUSTER_B_SVC_CIDR_DUAL}
+
+Probe Interval Is Updated Without A Restart
+    [Documentation]    Apply and remove a probe interval override on cluster A.
+    SSHLibrary.Switch Connection    cluster-a
+    VAR    ${KUBECONFIG}=    ${C2CC_KUBECONFIGS}[cluster-a]    scope=TEST
+    Wait For Correct RemoteCluster CR Count    cluster-a    2
+    ${baseline}=    Get RemoteCluster Probe Intervals    cluster-a
+    ${target}=    Set Variable If    "15s" in $baseline    20s    15s
+    VAR    ${override}=    clusterToCluster: {probeInterval: ${target}}\n
+    VAR    ${applied}=    ${FALSE}
+    TRY
+        ${event}    ${_}=    Drop In MicroShift Config Hot Reload
+        ...    ${override}    ${PROBE_INTERVAL_DROP_IN}    clusterToCluster.probeInterval
+        VAR    ${applied}=    ${TRUE}
+        Should End With    ${event}[note]    ; services: none
+        ${intervals}=    Get RemoteCluster Probe Intervals    cluster-a
+        ${expected}=    Create List    ${target}    ${target}
+        Should Be Equal    ${intervals}    ${expected}
+    FINALLY
+        IF    $applied
+            ${event}    ${_}=    Remove MicroShift Config Drop In Live
+            ...    ${PROBE_INTERVAL_DROP_IN}    clusterToCluster.probeInterval
+            Should End With    ${event}[note]    ; services: none
+        ELSE
+            Remove Drop In MicroShift Config    ${PROBE_INTERVAL_DROP_IN}
+        END
+    END
+    ${restored}=    Get RemoteCluster Probe Intervals    cluster-a
+    Should Be Equal    ${restored}    ${baseline}
 
 
 *** Keywords ***
@@ -103,14 +138,20 @@ Verify RemoteCluster CR Spec
     ...    ${alias}
     ...    oc get remoteclusters.microshift.io -l app.kubernetes.io/managed-by=c2cc-route-manager -o jsonpath='{.items[*].spec.probeTargets[*]}'
     Should Contain    ${targets}    ${expected_target}
-    ${intervals}=    Oc On Cluster
-    ...    ${alias}
-    ...    oc get remoteclusters.microshift.io -l app.kubernetes.io/managed-by=c2cc-route-manager -o jsonpath='{.items[*].spec.probeInterval}'
-    Should Not Be Empty    ${intervals}
-    @{interval_list}=    Split String    ${intervals}
+    ${interval_list}=    Get RemoteCluster Probe Intervals    ${alias}
+    Should Not Be Empty    ${interval_list}
     FOR    ${interval}    IN    @{interval_list}
         Should Match Regexp    ${interval}    ^[0-9]+(s|m|h)$
     END
+
+Get RemoteCluster Probe Intervals
+    [Documentation]    Return the probe intervals of the C2CC-managed RemoteClusters.
+    [Arguments]    ${alias}
+    ${intervals}=    Oc On Cluster
+    ...    ${alias}
+    ...    oc get remoteclusters.microshift.io -l app.kubernetes.io/managed-by=c2cc-route-manager -o jsonpath='{.items[*].spec.probeInterval}'
+    ${interval_list}=    Split String    ${intervals}
+    RETURN    ${interval_list}
 
 Verify RemoteCluster CR Label
     [Documentation]    Verify all RemoteCluster CRs have the app.kubernetes.io/managed-by=c2cc-route-manager label.

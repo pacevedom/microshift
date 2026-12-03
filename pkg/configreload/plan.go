@@ -11,9 +11,11 @@ import (
 )
 
 type restartPlan struct {
-	fields          []string
-	services        []string
-	changeVerbosity bool
+	fields              []string
+	services            []string
+	changeVerbosity     bool
+	changeManifestPaths bool
+	changeProbeInterval bool
 }
 
 func planRestart(applied, candidate *config.Config) (restartPlan, error) {
@@ -38,24 +40,33 @@ func planChanges(before, after reflect.Value, allow func(path string) bool) (res
 	var plan restartPlan
 	var unsupported []string
 	visitChanges(before, after, "", "", func(path, targets string) {
-		if path == "debugging.logLevel" && allow(path) {
-			plan.fields = append(plan.fields, path)
-			plan.changeVerbosity = true
+		// This internal field is derived entirely from a validated live
+		// option. Other computed changes still reject the whole edit.
+		if path == "clusterToCluster.ResolvedProbeInterval" {
 			return
 		}
-		if targets == "" || !allow(path) {
+		if !allow(path) {
 			unsupported = append(unsupported, path)
 			return
 		}
-		plan.fields = append(plan.fields, path)
-		for name := range strings.SplitSeq(targets, ",") {
-			name = strings.TrimSpace(name)
-			if name == "" || name == "-" {
-				unsupported = append(unsupported, path)
-				return
+		switch path {
+		case "debugging.logLevel":
+			plan.changeVerbosity = true
+		case "manifests.kustomizePaths":
+			plan.changeManifestPaths = true
+		case "clusterToCluster.probeInterval":
+			plan.changeProbeInterval = true
+		default:
+			for name := range strings.SplitSeq(targets, ",") {
+				name = strings.TrimSpace(name)
+				if name == "" || name == "-" {
+					unsupported = append(unsupported, path)
+					return
+				}
+				plan.services = append(plan.services, name)
 			}
-			plan.services = append(plan.services, name)
 		}
+		plan.fields = append(plan.fields, path)
 	})
 	if len(unsupported) > 0 {
 		slices.Sort(unsupported)
