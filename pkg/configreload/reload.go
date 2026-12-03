@@ -1,5 +1,5 @@
-// Package configreload watches the configuration files and requests targeted
-// service restarts when supported settings change.
+// Package configreload watches the configuration files and applies supported
+// changes at runtime.
 package configreload
 
 import (
@@ -7,11 +7,13 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strconv"
 
 	"github.com/openshift/microshift/pkg/config"
 	"github.com/openshift/microshift/pkg/servicemanager"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/uuid"
+	"k8s.io/component-base/logs"
 	"k8s.io/klog/v2"
 )
 
@@ -133,7 +135,7 @@ func (r *reloader) reload(ctx context.Context) {
 		r.events.publishRejection(ctx, "one or more changes do not support live reload; check the MicroShift journal for details")
 		return
 	}
-	if len(plan.services) == 0 || ctx.Err() != nil {
+	if len(plan.fields) == 0 || ctx.Err() != nil {
 		return
 	}
 	klog.InfoS("MicroShift config reload starting", "fields", plan.fields, "services", plan.services)
@@ -142,7 +144,10 @@ func (r *reloader) reload(ctx context.Context) {
 		reloadID = string(uuid.NewUUID())
 		r.events.publish(ctx, reloadID, "Detected", plan)
 	}
-	if err := r.restart(ctx, r.applied, candidate, plan.services...); err != nil {
+	if len(plan.services) > 0 {
+		err = r.restart(ctx, r.applied, candidate, plan.services...)
+	}
+	if err != nil {
 		if errors.Is(err, ErrPendingCertificateRenewal) {
 			detail := ErrPendingCertificateRenewal.Error()
 			klog.InfoS("MicroShift config reload rejected: "+detail, "fields", plan.fields)
@@ -166,6 +171,20 @@ func (r *reloader) reload(ctx context.Context) {
 			r.events.publishFailure(ctx, reloadID, plan, err)
 		}
 		return
+	}
+	// Do not change the running verbosity until any service restarts succeed.
+	if plan.changeVerbosity {
+		if _, err := logs.GlogSetter(strconv.Itoa(candidate.GetVerbosity())); err != nil {
+			// A valid level should never fail. The services may already be
+			// running the candidate, so another reload is not safe.
+			r.hold = reloadHoldUntilRestart
+			klog.ErrorS(err, "Could not set MicroShift log verbosity; restart MicroShift")
+			if r.events != nil && ctx.Err() == nil {
+				r.events.publishEvent(ctx, reloadID, "Failed", corev1.EventTypeWarning,
+					"Configuration reload failed; stage: apply-log-level; restart MicroShift; "+plan.eventDetails())
+			}
+			return
+		}
 	}
 	r.applied = candidate
 	klog.InfoS("MicroShift config reload applied", "fields", plan.fields, "services", plan.services)

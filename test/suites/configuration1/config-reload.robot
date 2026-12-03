@@ -1,5 +1,5 @@
 *** Settings ***
-Documentation       Verify that configuration edits can be paused and resumed without restarting MicroShift.
+Documentation       Verify configuration reload and pause/resume without restarting MicroShift.
 
 Resource            ../../resources/microshift-config.resource
 Resource            ../../resources/microshift-process.resource
@@ -15,6 +15,7 @@ Suite Teardown      Run Keywords
 
 *** Variables ***
 ${RELOAD_PAUSE_DROP_IN}     99-test-config-reload-pause
+${RELOAD_LOG_DROP_IN}       99-test-config-reload-log-level
 ${RELOAD_DNS_BASELINE}      ${EMPTY}
 ${RELOAD_DNS_APPLIED}       ${False}
 
@@ -41,6 +42,22 @@ Pending Config Is Applied Only After Live Reload Resumes
     Wait For In-Process Config Reload    ${pid}    ${previous}    dns.hosts.status
     VAR    ${RELOAD_DNS_APPLIED}=    ${True}    scope=TEST
     Wait Until Keyword Succeeds    30s    1s    DNS Hosts ConfigMap Status Should Be    ${target}
+
+Log Level Is Applied Live And Allows A Later API Server Restart
+    [Documentation]    Change the verbosity without restarting any service, then reload an API server setting.
+    ${config}=    Show Config    effective
+    ${level}=    Set Variable If    $config["debugging"]["logLevel"].lower() == "debug"    Trace    Debug
+    ${max_files}=    Evaluate    $config["apiServer"]["auditLog"]["maxFiles"] + 1
+    VAR    ${logging}=    debugging: {logLevel: ${level}}\n
+    ${event}    ${_}=    Drop In MicroShift Config Hot Reload
+    ...    ${logging}    ${RELOAD_LOG_DROP_IN}    debugging.logLevel
+    Should End With    ${event}[note]    ; services: none
+
+    VAR    ${yaml}=    ${logging}apiServer: {auditLog: {maxFiles: ${max_files}}}\n
+    ${event}    ${_}=    Drop In MicroShift Config Hot Reload
+    ...    ${yaml}    ${RELOAD_LOG_DROP_IN}    apiServer.auditLog.maxFiles
+    Should End With    ${event}[note]    ; services: kube-apiserver
+    [Teardown]    Restore Log Level Reload Test Configuration
 
 
 *** Keywords ***
@@ -69,4 +86,15 @@ Restore Live Reload Test Configuration
     END
     IF    $RELOAD_DNS_BASELINE
         Wait Until Keyword Succeeds    30s    1s    DNS Hosts ConfigMap Status Should Be    ${RELOAD_DNS_BASELINE}
+    END
+
+Restore Log Level Reload Test Configuration
+    [Documentation]    Remove the test override and wait for reversion if both edits succeeded.
+    IF    $TEST_STATUS == "PASS"
+        Remove MicroShift Config Drop In Live
+        ...    ${RELOAD_LOG_DROP_IN}
+        ...    debugging.logLevel
+        ...    apiServer.auditLog.maxFiles
+    ELSE
+        Remove Drop In MicroShift Config    ${RELOAD_LOG_DROP_IN}
     END

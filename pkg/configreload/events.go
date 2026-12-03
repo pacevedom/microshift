@@ -35,8 +35,16 @@ func newReloadEventPublisher(cfg *config.Config) (*reloadEventPublisher, error) 
 	return &reloadEventPublisher{client: client, nodeName: cfg.CanonicalNodeName()}, nil
 }
 
+func (plan restartPlan) eventDetails() string {
+	services := strings.Join(plan.services, ", ")
+	if services == "" {
+		services = "none"
+	}
+	return fmt.Sprintf("fields: %s; services: %s", strings.Join(plan.fields, ", "), services)
+}
+
 func (p *reloadEventPublisher) publish(ctx context.Context, reloadID, phase string, plan restartPlan) {
-	note := fmt.Sprintf("Configuration reload %s; fields: %s; services: %s", strings.ToLower(phase), strings.Join(plan.fields, ", "), strings.Join(plan.services, ", "))
+	note := fmt.Sprintf("Configuration reload %s; %s", strings.ToLower(phase), plan.eventDetails())
 	p.publishEvent(ctx, reloadID, phase, corev1.EventTypeNormal, note)
 }
 

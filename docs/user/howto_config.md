@@ -727,6 +727,9 @@ The following changes can be applied without restarting the MicroShift process:
 
 - `apiServer.auditLog` and `apiServer.tls`. The TLS policy is shared by several
   components; updating it briefly interrupts the API.
+- `debugging.logLevel` changes the running log verbosity without restarting any
+  service. If the same edit requires service restarts, the new level takes
+  effect only after those restarts succeed.
 - `dns.configFile` changes which Corefile is watched. `dns.resources` updates
   CoreDNS resource requests and limits. `dns.hosts.status` enables or disables
   hosts-file support; to change `dns.hosts.file` live, keep hosts support enabled
@@ -751,16 +754,16 @@ the edits are applied live. The MicroShift journal reports whether reload was
 applied, rejected, or failed.
 
 For a supported configuration change, MicroShift emits `ConfigReloadDetected`
-before restarting the affected services and `ConfigReloadApplied` after those
-services report ready. If MicroShift rejects an invalid configuration or an
-unsupported live change before restarting any services, it emits a
-`ConfigReloadRejected` Warning Event instead. If the restart attempt fails
-after `ConfigReloadDetected`, MicroShift emits `ConfigReloadFailed`, a Warning
-Event with the same reload ID. It reports the failed stage and service when
-known, and whether the previous configuration was left running (`unchanged`),
-`restored`, or could not be restored (`restore-failed`). When the outcome is
-unavailable, the Event reports `unknown`. These Events refer to the MicroShift
-Node. A `prepare` failure occurs before any affected service is stopped.
+before applying it and `ConfigReloadApplied` when the change is active and
+any restarted services report ready. If MicroShift rejects an invalid
+configuration or an unsupported live change before restarting any services, it
+emits a `ConfigReloadRejected` Warning Event instead. If applying the change
+fails after `ConfigReloadDetected`, MicroShift emits `ConfigReloadFailed`, a
+Warning Event with the same reload ID. A failed service restart reports the
+failed stage and service when known, and whether the previous configuration was
+left running (`unchanged`), `restored`, or could not be restored (`restore-failed`).
+These Events refer to the MicroShift Node. A `prepare` failure occurs before
+any affected service is stopped.
 `ConfigReloadFailed` includes a diagnostic message when it is safe to publish.
 The journal contains the full error.
 When the merged configuration fails validation, `ConfigReloadRejected`

@@ -11,8 +11,9 @@ import (
 )
 
 type restartPlan struct {
-	fields   []string
-	services []string
+	fields          []string
+	services        []string
+	changeVerbosity bool
 }
 
 func planRestart(applied, candidate *config.Config) (restartPlan, error) {
@@ -37,6 +38,11 @@ func planChanges(before, after reflect.Value, allow func(path string) bool) (res
 	var plan restartPlan
 	var unsupported []string
 	visitChanges(before, after, "", "", func(path, targets string) {
+		if path == "debugging.logLevel" && allow(path) {
+			plan.fields = append(plan.fields, path)
+			plan.changeVerbosity = true
+			return
+		}
 		if targets == "" || !allow(path) {
 			unsupported = append(unsupported, path)
 			return

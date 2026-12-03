@@ -18,6 +18,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
+	"k8s.io/component-base/logs"
+	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 )
 
@@ -181,7 +183,7 @@ func TestReloadFromDisk(t *testing.T) {
 	reload()
 	require.Equal(t, []string{replacement}, attempts, "an invalid candidate must not restart a service")
 
-	writeConfig(t, dropIn, hostsYAML(original)+"debugging:\n  logLevel: Debug\n")
+	writeConfig(t, dropIn, hostsYAML(original)+"certificates:\n  servingValidity: 1008h\n")
 	reload()
 	require.Equal(t, []string{replacement}, attempts, "a mixed edit must not partially apply")
 
@@ -196,6 +198,54 @@ func TestReloadFromDisk(t *testing.T) {
 	writeConfig(t, dropIn, hostsYAML(replacement))
 	reload()
 	require.Equal(t, []string{replacement, masked}, attempts, "a failed restart must not advance the applied config")
+}
+
+func TestReloadLogLevel(t *testing.T) {
+	t.Cleanup(klog.CaptureState().Restore)
+	_, err := logs.GlogSetter("2")
+	require.NoError(t, err)
+	boot, err := (config.ConfigFileContents{}).Load()
+	require.NoError(t, err)
+
+	dir := t.TempDir()
+	var restarts int
+	restartErr := errors.New("API server did not become ready")
+	r := reloader{
+		mainFile:  filepath.Join(dir, "config.yaml"),
+		dropInDir: filepath.Join(dir, "config.d"),
+		applied:   boot,
+		restart: func(_ context.Context, _, _ *config.Config, services ...string) error {
+			require.Equal(t, []string{"kube-apiserver"}, services)
+			require.False(t, klog.V(4).Enabled(), "verbosity must not change before restart succeeds")
+			restarts++
+			return restartErr
+		},
+	}
+	require.NoError(t, os.Mkdir(r.dropInDir, 0700))
+	dropIn := filepath.Join(r.dropInDir, "99-verbosity.yaml")
+	writeConfig(t, dropIn, "debugging: {logLevel: Debug}\n")
+	r.reload(t.Context())
+	require.Zero(t, restarts)
+	require.True(t, klog.V(4).Enabled())
+	require.False(t, klog.V(5).Enabled())
+
+	require.NoError(t, os.Remove(dropIn))
+	r.reload(t.Context())
+	require.Zero(t, restarts)
+	require.True(t, klog.V(2).Enabled())
+	require.False(t, klog.V(3).Enabled())
+
+	writeConfig(t, dropIn, "debugging: {logLevel: Trace}\napiServer: {auditLog: {maxFiles: 20}}\n")
+	r.reload(t.Context())
+	require.Equal(t, 1, restarts)
+	require.False(t, klog.V(3).Enabled(), "a failed restart must retain the previous level")
+
+	restartErr = nil
+	writeConfig(t, dropIn, "debugging: {logLevel: Trace}\napiServer: {auditLog: {maxFiles: 21}}\n")
+	r.reload(t.Context())
+	require.Equal(t, 2, restarts)
+	require.True(t, klog.V(6).Enabled())
+	require.False(t, klog.V(7).Enabled())
 }
 
 func TestReloadPauseAndResume(t *testing.T) {
@@ -422,8 +472,8 @@ func TestReloadEvents(t *testing.T) {
 			rejection: "candidate failed loading or validation",
 		},
 		{
-			name:      "unsupported change mixed with a supported change",
-			candidate: "ingress:\n  status: Removed\ndebugging:\n  logLevel: Debug\n",
+			name:      "unsupported change mixed with a live log-level change",
+			candidate: "certificates:\n  servingValidity: 1008h\ndebugging:\n  logLevel: Debug\n",
 			rejection: "one or more changes do not support live reload",
 		},
 		{

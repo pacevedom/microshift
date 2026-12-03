@@ -43,7 +43,9 @@ func TestKCMDefaultConfigAsset(t *testing.T) {
 
 func TestConfigure(t *testing.T) {
 	cfg := config.NewDefault()
-	runner, err := (&KubeControllerManager{}).PrepareRun(context.Background(), cfg)
+	service := NewKubeControllerManager(cfg.GetVerbosity())
+	cfg.Debugging.LogLevel = "Debug" // A reload must not change the command's logging initialization.
+	runner, err := service.PrepareRun(context.Background(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -292,13 +292,16 @@ func RunMicroshift(cfg *config.Config) error {
 	runCtx, runCancel := context.WithCancel(context.Background())
 	m := servicemanager.NewServiceManager(startRec)
 	rotationUpdates := make(chan time.Time, 1)
+	// Embedded commands must present the same logging options on every run.
+	// The config reloader changes the running logger separately.
+	bootVerbosity := cfg.GetVerbosity()
 	util.Must(m.AddService(&node.NetworkConfiguration{}))
 	util.Must(m.AddService(&controllers.EtcdService{}))
 	util.Must(m.AddService(&sysconfwatch.SysConfWatchController{}))
 	util.Must(m.AddService(&apiServerCredentials{dataDir: config.DataDir, lockPath: certificateLockPath, rotationUpdates: rotationUpdates}))
-	util.Must(m.AddService(&controllers.KubeAPIServer{}))
+	util.Must(m.AddService(controllers.NewKubeAPIServer(bootVerbosity)))
 	util.Must(m.AddService(&controllers.KubeScheduler{}))
-	util.Must(m.AddService(&controllers.KubeControllerManager{}))
+	util.Must(m.AddService(controllers.NewKubeControllerManager(bootVerbosity)))
 	util.Must(m.AddService(&controllers.OpenShiftCRDManager{}))
 	util.Must(m.AddService(&controllers.OCPRouteControllerManager{}))
 	util.Must(m.AddService(&controllers.OpenShiftDefaultSCCManager{}))

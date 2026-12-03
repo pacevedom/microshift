@@ -88,6 +88,10 @@ type KubeAPIServer struct {
 	featureGateArgs     []string
 }
 
+func NewKubeAPIServer(bootVerbosity int) *KubeAPIServer {
+	return &KubeAPIServer{verbosity: bootVerbosity}
+}
+
 func (s *KubeAPIServer) PrepareRun(_ context.Context, cfg *config.Config) (servicemanager.Runner, error) {
 	policy, err := apiserver.GetPolicy(cfg.ApiServer.AuditLog.Profile)
 	if err != nil {
@@ -120,7 +124,7 @@ func (s *KubeAPIServer) PrepareRun(_ context.Context, cfg *config.Config) (servi
 	network.ServiceNetwork = slices.Clone(network.ServiceNetwork)
 
 	return &KubeAPIServer{
-		verbosity:           cfg.GetVerbosity(),
+		verbosity:           s.verbosity,
 		apiServer:           apiServer,
 		network:             network,
 		baseDomain:          cfg.DNS.BaseDomain,

@@ -44,8 +44,13 @@ const (
 )
 
 type KubeControllerManager struct {
+	bootVerbosity       int
 	args                []string
 	adminKubeconfigPath string
+}
+
+func NewKubeControllerManager(bootVerbosity int) *KubeControllerManager {
+	return &KubeControllerManager{bootVerbosity: bootVerbosity}
 }
 
 func (s *KubeControllerManager) Name() string           { return "kube-controller-manager" }
@@ -85,7 +90,7 @@ func (s *KubeControllerManager) PrepareRun(_ context.Context, cfg *config.Config
 			"use-service-account-credentials":  {"true"},
 			"cluster-signing-cert-file":        {clusterSigningCert},
 			"cluster-signing-key-file":         {clusterSigningKey},
-			"v":                                {strconv.Itoa(cfg.GetVerbosity())},
+			"v":                                {strconv.Itoa(s.bootVerbosity)},
 			"tls-cipher-suites":                {strings.Join(cfg.ApiServer.TLS.CipherSuites, ",")},
 			"tls-min-version":                  {cfg.ApiServer.TLS.MinVersion},
 			// Use the same certificates as the apiserver for localhost communication
