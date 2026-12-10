@@ -756,6 +756,13 @@ The following changes can be applied without restarting the MicroShift process:
 - `network.serviceNodePortRange` restarts the API server. The new range must
   contain the entire active range so existing NodePort allocations remain valid.
   Shrinking or shifting the range is not supported via live reload.
+- `network.multus.status` can be changed from `Disabled` to `Enabled` on a
+  single-node cluster using MicroShift-managed OVN-K. Install the Multus RPM
+  and ensure the running CRI-O uses `multus-cni-network` as its default network
+  before editing the MicroShift configuration. MicroShift applies the Multus
+  resources without restarting CRI-O. Disabling live is rejected: setting
+  `Disabled` does not uninstall Multus, even after restarting MicroShift.
+  A failed deployment may leave resources that were already applied.
 - `telemetry` reloads the status, endpoint, and proxy on builds that support
   telemetry.
 

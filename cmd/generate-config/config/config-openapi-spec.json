@@ -1100,7 +1100,7 @@
           "type": "object",
           "properties": {
             "status": {
-              "description": "Status controls the deployment of the Multus CNI.\nChanging from \"Enabled\" to \"Disabled\" will not cause Multus CNI to be deleted.\nAllowed values are: unset (disabled), \"Enabled\", or \"Disabled\"",
+              "description": "Status controls the deployment of the Multus CNI.\nChanging from \"Enabled\" to \"Disabled\" will not cause Multus CNI to be deleted.\nLive reload supports enabling Multus on a single-node cluster with prepared CRI-O; disabling is not supported live.\nAllowed values are: unset (disabled), \"Enabled\", or \"Disabled\"",
               "type": "string",
               "default": "Disabled",
               "enum": [

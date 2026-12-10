@@ -158,6 +158,24 @@ func TestPlanNodePortRangeChange(t *testing.T) {
 	}
 }
 
+func TestPlanMultusEnable(t *testing.T) {
+	boot := config.Config{
+		Network: config.Network{Multus: config.Multus{Status: config.MultusDisabled}},
+	}
+	enabled := boot
+	enabled.Network.Multus.Status = config.MultusEnabled
+
+	plan, err := planRestart(&boot, &enabled)
+	require.NoError(t, err)
+	require.Equal(t, []string{"network.multus.status"}, plan.fields)
+	require.Equal(t, []string{"infrastructure-services-manager"}, plan.services)
+
+	boot.Debugging.LogLevel = "Debug"
+	plan, err = planRestart(&enabled, &boot)
+	require.ErrorContains(t, err, "network.multus.status")
+	require.Empty(t, plan.fields, "a disable request must not apply the rest of a mixed edit")
+}
+
 func TestReloadFromDisk(t *testing.T) {
 	dir := t.TempDir()
 	mainFile := filepath.Join(dir, "config.yaml")

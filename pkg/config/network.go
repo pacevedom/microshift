@@ -36,14 +36,18 @@ const (
 	MultusDisabled MultusStatusEnum = "Disabled"
 )
 
+// MultusCRIOConfigPath is the CRI-O drop-in installed by the Multus RPM.
+const MultusCRIOConfigPath = "/etc/crio/crio.conf.d/12-microshift-multus.conf"
+
 type Multus struct {
 	// Status controls the deployment of the Multus CNI.
 	// Changing from "Enabled" to "Disabled" will not cause Multus CNI to be deleted.
+	// Live reload supports enabling Multus on a single-node cluster with prepared CRI-O; disabling is not supported live.
 	// Allowed values are: unset (disabled), "Enabled", or "Disabled"
 	//
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:default=Disabled
-	Status MultusStatusEnum `json:"status"`
+	Status MultusStatusEnum `json:"status" restart:"infrastructure-services-manager"`
 }
 
 type Network struct {

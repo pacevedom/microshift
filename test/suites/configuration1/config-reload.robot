@@ -16,6 +16,7 @@ Suite Teardown      Run Keywords
 *** Variables ***
 ${RELOAD_PAUSE_DROP_IN}     99-test-config-reload-pause
 ${RELOAD_LOG_DROP_IN}       99-test-config-reload-log-level
+${RELOAD_MULTUS_DROP_IN}    99-test-config-reload-multus
 ${RELOAD_DNS_BASELINE}      ${EMPTY}
 ${RELOAD_DNS_APPLIED}       ${False}
 
@@ -58,6 +59,22 @@ Log Level Is Applied Live And Allows A Later API Server Restart
     ...    ${yaml}    ${RELOAD_LOG_DROP_IN}    apiServer.auditLog.maxFiles
     Should End With    ${event}[note]    ; services: kube-apiserver
     [Teardown]    Restore Log Level Reload Test Configuration
+
+Multus Enable Requires A Prepared Host
+    [Documentation]    Reject live enablement before restarting infrastructure when the Multus RPM is missing.
+    ${config}=    Show Config    effective
+    Skip If    $config["network"]["multus"]["status"] == "Enabled"    Multus is already enabled.
+    ${_}    ${rc}=    Execute Command
+    ...    test -f /etc/crio/crio.conf.d/12-microshift-multus.conf
+    ...    sudo=True
+    ...    return_rc=True
+    Skip If    $rc == 0    This case requires a host without the Multus CRI-O configuration.
+    Should Be Equal As Integers    ${rc}    1
+    VAR    ${yaml}=    network: {multus: {status: Enabled}}\n
+    ${event}    ${_}=    Drop In MicroShift Config Hot Reload
+    ...    ${yaml}    ${RELOAD_MULTUS_DROP_IN}    network.multus.status    outcome=Rejected
+    Should Contain    ${event}[note]    requires the Multus RPM
+    [Teardown]    Remove Drop In MicroShift Config    ${RELOAD_MULTUS_DROP_IN}
 
 
 *** Keywords ***

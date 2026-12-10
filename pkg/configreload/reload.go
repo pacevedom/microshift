@@ -147,6 +147,18 @@ func (r *reloader) reload(ctx context.Context) {
 	if len(plan.fields) == 0 || ctx.Err() != nil {
 		return
 	}
+	multusEnable := !r.applied.Network.Multus.IsEnabled() && candidate.Network.Multus.IsEnabled()
+	if multusEnable {
+		if err := validateMultusEnable(ctx, candidate, config.MultusCRIOConfigPath); err != nil {
+			klog.ErrorS(err, "MicroShift config reload rejected")
+			detail := "cannot enable Multus on the running host"
+			if public, ok := errors.AsType[FailureDetail](err); ok {
+				detail = public.Error()
+			}
+			r.events.publishRejection(ctx, detail)
+			return
+		}
+	}
 	klog.InfoS("MicroShift config reload starting", "fields", plan.fields, "services", plan.services)
 	var reloadID string
 	if r.events != nil {
@@ -166,6 +178,10 @@ func (r *reloader) reload(ctx context.Context) {
 		}
 		klog.ErrorS(err, "MicroShift config reload failed", "fields", plan.fields, "services", plan.services)
 		if failure != nil {
+			// Restoring the old service configuration is not an uninstall.
+			if multusEnable && (failure.Stage == "start" || failure.Stage == "commit") {
+				err = errors.Join(FailureDetail("Multus resources may already have been applied; automatic uninstall is not supported"), err)
+			}
 			switch failure.Recovery {
 			case "restored":
 				r.hold = reloadHoldUntilDisabled

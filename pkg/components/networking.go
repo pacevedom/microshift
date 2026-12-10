@@ -18,11 +18,6 @@ import (
 	"k8s.io/klog/v2"
 )
 
-const (
-	// Multus CRI-O configuration file path with default CNI and plugin dirs.
-	multusCrioConfigPath = "/etc/crio/crio.conf.d/12-microshift-multus.conf"
-)
-
 func startCNIPlugin(ctx context.Context, cfg *config.Config, kubeconfigPath string) error {
 	if !cfg.Network.IsEnabled() {
 		klog.Warningf("CNI deployment disabled, OVN-K will not be available")
@@ -172,7 +167,7 @@ func deployMultus(ctx context.Context, cfg *config.Config, kubeconfigPath string
 		return nil
 	}
 
-	if exists, err := util.PathExists(multusCrioConfigPath); err != nil {
+	if exists, err := util.PathExists(config.MultusCRIOConfigPath); err != nil {
 		klog.Warningf("Could not check existence of cri-o configuration file for multus: %v", err)
 		return fmt.Errorf("could not check existence of cri-o configuration file for multus: %v", err)
 	} else if !exists {

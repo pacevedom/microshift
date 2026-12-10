@@ -23,6 +23,8 @@ func planRestart(applied, candidate *config.Config) (restartPlan, error) {
 		switch path {
 		case "dns.hosts.file":
 			return applied.DNS.Hosts.Status == config.HostsStatusEnabled && candidate.DNS.Hosts.Status == config.HostsStatusEnabled
+		case "network.multus.status":
+			return !applied.Network.Multus.IsEnabled() && candidate.Network.Multus.IsEnabled()
 		case "network.serviceNodePortRange":
 			// A Service can still allocate a port before the API server stops.
 			// A superset preserves every possible allocation without that race.
